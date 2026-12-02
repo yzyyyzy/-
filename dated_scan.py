@@ -152,6 +152,19 @@ def covered_range(value):
     return tuple(datetime.fromisoformat(value[key]) for key in ("start", "end"))
 
 
+def daily_evidence(db, query, calculated_at):
+    invalidations = {r["generation"]: dict(r) for r in db.execute("""SELECT * FROM dated_coverage_invalidations
+        WHERE channel=? AND day=? AND fingerprint=? AND julianday(detected_at)<=julianday(?) ORDER BY generation DESC""",
+        (*query, format_bound(calculated_at)))}
+    proofs = (coverage_evidence(row, calculated_at) for row in db.execute(
+        """SELECT * FROM dated_list_coverage WHERE channel=? AND day=? AND fingerprint=?
+        AND reason IN (?,?) AND confirmed_page>0""", (*query, LAST_PAGE, EMPTY)))
+    valid, invalid = [], []
+    for proof in filter(None, proofs):
+        (invalid if proof["generation"] in invalidations else valid).append(proof)
+    return valid, invalid, invalidations
+
+
 def coverage_detail(db, key, channel, day, calculated_at, *, source=None, before_attempt=None, before_round=None,
                     after_article=None):
     calculated_at = datetime.fromisoformat(format_bound(calculated_at.astimezone(TZ)))
@@ -167,14 +180,7 @@ def coverage_detail(db, key, channel, day, calculated_at, *, source=None, before
         conditions = """channel=? AND fingerprint=? AND reason IN (?,?) AND confirmed_page>0"""
         args = (key, query_hash, LAST_PAGE, EMPTY)
         query = (key, day.isoformat(), query_hash)
-        invalidations = {r["generation"]: dict(r) for r in db.execute("""SELECT * FROM dated_coverage_invalidations
-            WHERE channel=? AND day=? AND fingerprint=? AND detected_at<=? ORDER BY generation DESC""",
-            (*query, stamp(calculated_at)))}
-        proofs = (coverage_evidence(row, calculated_at) for row in db.execute(
-            f"SELECT * FROM dated_list_coverage WHERE {conditions} AND day=?", (*args, day.isoformat())))
-        valid, invalid = [], []
-        for proof in filter(None, proofs):
-            (invalid if proof["generation"] in invalidations else valid).append(proof)
+        valid, invalid, invalidations = daily_evidence(db, query, calculated_at)
         confirmed, unconfirmed = coverage_intervals(valid, start, end)
         cutoff = stamp(calculated_at + timedelta(seconds=1))[:19]
         latest = latest_coverage(db, conditions, args, cutoff, calculated_at)
@@ -183,8 +189,8 @@ def coverage_detail(db, key, channel, day, calculated_at, *, source=None, before
         metadata["latest_effective_completion"] = latest_coverage(
             db, conditions + """ AND NOT EXISTS (SELECT 1 FROM dated_coverage_invalidations i
                 WHERE i.channel=c.channel AND i.day=c.day AND i.fingerprint=c.fingerprint
-                AND i.generation=c.generation AND i.detected_at<=?)""",
-            (*args, stamp(calculated_at)), cutoff, calculated_at)
+                AND i.generation=c.generation AND julianday(i.detected_at)<=julianday(?))""",
+            (*args, format_bound(calculated_at)), cutoff, calculated_at)
     oldest = unconfirmed[0] if unconfirmed else None
     return dict(date=day.isoformat(), calculated_at=format_bound(calculated_at), target=interval(start, end),
                 evidence_supported=supported, confirmed=confirmed, unconfirmed=unconfirmed,

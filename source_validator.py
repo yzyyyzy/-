@@ -37,6 +37,10 @@ class CollectionPaused(Exception):
     pass
 
 
+def list_interval_minutes(source):
+    return 15 if source.get("supplement") else 5
+
+
 def effective_enabled(source, channel):
     return source.get("enabled", True) and channel.get("enabled", True)
 

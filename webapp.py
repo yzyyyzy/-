@@ -2,7 +2,7 @@ import asyncio
 import io
 import json
 from contextlib import asynccontextmanager
-from datetime import date
+from datetime import date, timedelta
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field, model_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 import dated_scan
+import integrity
 from fujian_session import FujianSession, SOURCE, VerificationChanged
 from migrate_channel_ids import initialize_runtime
 from source_validator import CollectionPaused, ConfigurationError, effective_enabled
@@ -28,8 +29,13 @@ async def lifespan(app):
     with connection() as db:
         db.executemany("""UPDATE source_verifications SET opened_at=NULL
             WHERE source=? AND channel=? AND recovered_at IS NULL""", ((SOURCE, key) for key in fujian.channels))
+    app.state.collection_tick = None
+
+    def collection_tick():
+        app.state.collection_tick = now()
+
     tasks = [asyncio.create_task(loop(action, interval)) for action, interval in (
-        (lambda: schedule(fujian), 15), (schedule_details, 15), (lambda: schedule_backfill(fujian), 15),
+        (lambda: schedule(fujian, on_tick=collection_tick), 15), (schedule_details, 15), (lambda: schedule_backfill(fujian), 15),
         (lambda: send_due(settings()), 20))]
     if fujian:
         tasks.append(asyncio.create_task(loop(fujian.observe, 2)))
@@ -183,6 +189,62 @@ def source_coverage(channel_id: str, date: date, before_attempt: int | None = Qu
     return dict(id=channel_id, enabled=effective_enabled(source, channel), status=saved.get("status"),
                 error=saved.get("error"), last_list=saved.get("last_list"),
                 last_backfill_list=saved.get("last_backfill_list"), **detail)
+
+
+def integrity_clock(day):
+    calculated_at = now()
+    calculated_at = calculated_at.replace(microsecond=calculated_at.microsecond // 1000 * 1000)
+    day = day or calculated_at.date()
+    if day > calculated_at.date():
+        raise HTTPException(422, "请选择北京时间今天或更早的日期")
+    return day, calculated_at
+
+
+def integrity_sources():
+    try:
+        return list(source_list())
+    except ConfigurationError as exc:
+        raise HTTPException(503, str(exc)) from exc
+
+
+def scheduler_health(request, calculated_at):
+    tick = getattr(request.app.state, "collection_tick", None)
+    if tick is None:
+        return "unknown"
+    return "active" if calculated_at - tick < timedelta(seconds=60) else "stalled"
+
+
+@app.get("/api/v1/integrity")
+def integrity_summary(request: Request, date: date | None = None):
+    day, calculated_at = integrity_clock(date)
+    entries = integrity_sources()
+    with connection(read_only=True) as db:
+        db.execute("BEGIN")
+        return integrity.summary(db, entries, day, calculated_at, scheduler_health(request, calculated_at))
+
+
+@app.get("/api/v1/integrity/{channel_id}")
+def integrity_detail(channel_id: str, request: Request, date: date, before_attempt: int | None = Query(None, gt=0),
+                     before_round: int | None = Query(None, gt=0), after_article: str | None = Query(None),
+                     job_offset: int = Query(0, ge=0)):
+    day, calculated_at = integrity_clock(date)
+    entries = integrity_sources()
+    selected = next((entry for entry in entries if entry[0] == channel_id), None)
+    if selected is None:
+        raise HTTPException(404, "未找到栏目")
+    _, source, channel = selected
+    with connection(read_only=True) as db:
+        db.execute("BEGIN")
+        saved, current, queues, outcomes = integrity.snapshot(db, entries)
+        view, jobs = integrity.channel_view(db, selected, saved.get(channel_id, {}), day, calculated_at,
+                                           scheduler_health(request, calculated_at), current, queues, outcomes)
+        detail = dated_scan.coverage_detail(db, channel_id, channel, day, calculated_at, source=source["id"],
+                                           before_attempt=before_attempt, before_round=before_round,
+                                           after_article=after_article)
+        detail.pop("pending_jobs")
+        limit = integrity.JOB_PAGE_SIZE
+        return dict(detail, **view, jobs=jobs[job_offset:job_offset + limit],
+                    next_job=job_offset + limit if job_offset + limit < len(jobs) else None)
 
 
 @app.post("/api/v1/source-verifications/{verification_id}/open")

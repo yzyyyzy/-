@@ -18,7 +18,7 @@ import dated_scan
 import fujian_session
 from collector import check_collection, Fetcher, check_attachments, detail_body, needs_attachment_check, read_sources, scan_list, shanghai_notice_path
 from notice_fields import merge_attachment
-from source_validator import CollectionPaused, ConfigurationError, DATED_PROCUREMENT, collection_guard, effective_enabled, iter_channels
+from source_validator import list_interval_minutes, CollectionPaused, ConfigurationError, DATED_PROCUREMENT, collection_guard, effective_enabled, iter_channels
 from storage import ROOT, connection, encode, ingest, now, reminders, review_fujian_link, stamp
 
 LOG = logging.getLogger("monitor")
@@ -245,7 +245,7 @@ async def capture(fetcher, key, source, channel, state, config):
               else datetime.fromisoformat(baseline) - timedelta(minutes=30))
     state_save(key, dict(baseline=baseline, last_attempt=at, status="采集中"))
     status = {"count": 0, "status": "正常", "error": "", "error_type": "", "failures": 0}
-    delay = 15 if source.get("supplement") else 5
+    delay = list_interval_minutes(source)
     seen = set()
     initial = not state.get("history_initialized")
     pristine = "baseline" not in state
@@ -433,7 +433,7 @@ async def capture_dated(fetcher, key, source, channel, state):
                 break
     finally:
         dated_scan.LIVE_JOBS.discard(identity)
-    delay = 15 if source.get("supplement") else 5
+    delay = list_interval_minutes(source)
     failures = state.get("failures", 0) + 1 if error else 0
     category = failure_type(error) if error else ""
     if error and not recognized:
@@ -910,7 +910,7 @@ async def poll(force=False):
     await asyncio.gather(*(checked(job) for job in work))
 
 
-async def schedule(fujian=None):
+async def schedule(fujian=None, *, on_tick=None):
     active = {}
     gate = asyncio.Semaphore(6)
     source_gates = {}
@@ -952,6 +952,8 @@ async def schedule(fujian=None):
                 if key not in active and ((managed and fujian.scan_after_window_close)
                                           or state.get("next_at", "") <= stamp()):
                     active[key] = asyncio.create_task(run(key, source, channel, state))
+            if on_tick:
+                on_tick()
             await asyncio.sleep(15)
     finally:
         for task in active.values():
