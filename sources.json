@@ -1,0 +1,555 @@
+[
+  {
+    "id": "zj-cg",
+    "name": "浙江政府采购网",
+    "region": "浙江",
+    "channels": [
+      {
+        "name": "采购公告",
+        "url": "https://zfcg.czt.zj.gov.cn/site/category?parentId=600007&childrenCode=ZcyAnnouncement",
+        "adapter": "zj-procurement",
+        "code": "110-978863",
+        "kind": "招标"
+      },
+      {
+        "name": "采购意向",
+        "url": "https://zfcg.czt.zj.gov.cn/site/category?parentId=600007&childrenCode=ZcyAnnouncement",
+        "adapter": "zj-procurement",
+        "code": "110-600268",
+        "kind": "采购意向"
+      },
+      {
+        "name": "采购更正",
+        "url": "https://zfcg.czt.zj.gov.cn/site/category?parentId=600007&childrenCode=ZcyAnnouncement",
+        "browser_list": true,
+        "selector": ".search-list a[href*='/site/detail']",
+        "next": ".btn-next:not([disabled])",
+        "render": true,
+        "actions": [
+          {
+            "scope": ".po-tree-node__content",
+            "text": "更正公告"
+          }
+        ],
+        "kind": "更正"
+      }
+    ]
+  },
+  {
+    "id": "zj-gg",
+    "name": "浙江公共资源交易服务平台",
+    "region": "浙江",
+    "channels": [
+      {
+        "name": "政府采购公告",
+        "url": "https://ggzy.zj.gov.cn/jyxxgk/list.html?cate=%E6%94%BF%E5%BA%9C%E9%87%87%E8%B4%AD&catenum=002002&mycatenum=002002001",
+        "adapter": "zj-trade",
+        "code": "002002001",
+        "kind": "招标",
+        "render": true
+      },
+      {
+        "name": "政府采购更正",
+        "url": "https://ggzy.zj.gov.cn/jyxxgk/list.html?cate=%E6%94%BF%E5%BA%9C%E9%87%87%E8%B4%AD&catenum=002002&mycatenum=002002003",
+        "adapter": "zj-trade",
+        "code": "002002003",
+        "kind": "更正",
+        "render": true
+      },
+      {
+        "name": "工程招标公告",
+        "url": "https://ggzy.zj.gov.cn/jyxxgk/list.html?cate=%E5%B7%A5%E7%A8%8B%E5%BB%BA%E8%AE%BE&catenum=002001&mycatenum=002001002",
+        "adapter": "zj-trade",
+        "code": "002001002",
+        "kind": "招标",
+        "render": true
+      },
+      {
+        "name": "工程澄清修改",
+        "url": "https://ggzy.zj.gov.cn/jyxxgk/list.html?cate=%E5%B7%A5%E7%A8%8B%E5%BB%BA%E8%AE%BE&catenum=002001&mycatenum=002001006",
+        "adapter": "zj-trade",
+        "code": "002001006",
+        "kind": "更正",
+        "render": true
+      }
+    ]
+  },
+  {
+    "id": "fj-cg",
+    "name": "福建省政府采购网",
+    "region": "福建",
+    "channels": [
+      {
+        "name": "采购公告",
+        "url": "https://zfcg.czt.fujian.gov.cn/maincms-web/xmgg?channel=f582600e-065d-4f35-8966-48a33fa93863",
+        "browser_list": true,
+        "selector": ".el-table__body a[href]",
+        "next": ".btn-next:not([disabled])",
+        "render": true,
+        "actions": [
+          {
+            "scope": "li.el-menu-item",
+            "text": "采购公告"
+          }
+        ],
+        "kind": "招标"
+      },
+      {
+        "name": "采购更正",
+        "url": "https://zfcg.czt.fujian.gov.cn/maincms-web/xmgg?channel=f582600e-065d-4f35-8966-48a33fa93863",
+        "browser_list": true,
+        "selector": ".el-table__body a[href]",
+        "next": ".btn-next:not([disabled])",
+        "render": true,
+        "actions": [
+          {
+            "scope": "li.el-menu-item",
+            "text": "更正公告"
+          }
+        ],
+        "kind": "更正"
+      },
+      {
+        "name": "采购意向",
+        "url": "https://zfcg.czt.fujian.gov.cn/maincms-web/xmgg?channel=f582600e-065d-4f35-8966-48a33fa93863",
+        "browser_list": true,
+        "selector": ".el-table__body a[href]",
+        "next": ".btn-next:not([disabled])",
+        "render": true,
+        "actions": [
+          {
+            "scope": "li.el-menu-item",
+            "text": "采购意向公开"
+          }
+        ],
+        "kind": "采购意向"
+      }
+    ]
+  },
+  {
+    "id": "fj-gg",
+    "name": "福建公共资源交易电子公共服务平台",
+    "region": "福建",
+    "channels": [
+      {
+        "name": "工程招标",
+        "url": "https://ggzyfw.fujian.gov.cn/business/list",
+        "browser_list": true,
+        "selector": ".list-item a[href*='/business/detail']",
+        "next": ".btn-next:not([disabled])",
+        "render": true,
+        "actions": [],
+        "kind": "招标"
+      },
+      {
+        "name": "政府采购",
+        "url": "https://ggzyfw.fujian.gov.cn/business/list",
+        "browser_list": true,
+        "selector": ".list-item a[href*='/business/detail']",
+        "next": ".btn-next:not([disabled])",
+        "render": true,
+        "actions": [
+          {
+            "scope": ".el-radio-button",
+            "text": "政府采购"
+          }
+        ],
+        "kind": "招标"
+      },
+      {
+        "name": "政府采购更正",
+        "url": "https://ggzyfw.fujian.gov.cn/business/list",
+        "browser_list": true,
+        "selector": ".list-item a[href*='/business/detail']",
+        "next": ".btn-next:not([disabled])",
+        "render": true,
+        "actions": [
+          {
+            "scope": ".el-radio-button",
+            "text": "政府采购"
+          },
+          {
+            "scope": ".el-radio-button",
+            "text": "更正事项"
+          }
+        ],
+        "kind": "更正"
+      }
+    ]
+  },
+  {
+    "id": "sh-cg",
+    "name": "上海政府采购网",
+    "region": "上海",
+    "channels": [
+      {
+        "name": "采购公告",
+        "url": "https://www.zfcg.sh.gov.cn/site/category?parentId=137027&childrenCode=ZcyAnnouncement",
+        "adapter": "sh-procurement",
+        "code": "ZcyAnnouncement2",
+        "kind": "招标"
+      },
+      {
+        "name": "采购意向",
+        "url": "https://www.zfcg.sh.gov.cn/site/category?parentId=137027&childrenCode=ZcyAnnouncement",
+        "adapter": "sh-procurement",
+        "code": "77-379845",
+        "kind": "采购意向"
+      },
+      {
+        "name": "采购更正",
+        "url": "https://www.zfcg.sh.gov.cn/site/category?parentId=137027&childrenCode=ZcyAnnouncement",
+        "browser_list": true,
+        "selector": ".search-list a[href*='/site/detail']",
+        "next": ".btn-next:not([disabled])",
+        "render": true,
+        "actions": [
+          {
+            "scope": ".po-tree-node__content",
+            "text": "采购更正公告"
+          }
+        ],
+        "kind": "更正"
+      }
+    ]
+  },
+  {
+    "id": "sh-gg",
+    "name": "上海公共资源交易平台",
+    "region": "上海",
+    "channels": [
+      {
+        "name": "政府采购公告",
+        "url": "https://ljsca.shggzy.com/jyxxzc",
+        "stable_shanghai_id": true,
+        "browser_list": true,
+        "selector": "#allList li[onclick]",
+        "next": ".layui-laypage-next:not(.layui-disabled)",
+        "render": true,
+        "actions": [
+          {
+            "scope": ".select_ul1",
+            "text": "采购公告"
+          }
+        ],
+        "kind": "招标",
+        "title_selector": ".cs-span2"
+      },
+      {
+        "name": "政府采购更正",
+        "url": "https://ljsca.shggzy.com/jyxxzc",
+        "browser_list": true,
+        "selector": "#allList li[onclick]",
+        "next": ".layui-laypage-next:not(.layui-disabled)",
+        "render": true,
+        "actions": [
+          {
+            "scope": ".select_ul1",
+            "text": "更正公告"
+          }
+        ],
+        "kind": "更正",
+        "title_selector": ".cs-span2"
+      }
+    ]
+  },
+  {
+    "id": "cn-cg",
+    "name": "中国政府采购网",
+    "region": "",
+    "channels": [
+      {
+        "name": "地方采购",
+        "url": "https://www.ccgp.gov.cn/cggg/dfgg/index.htm",
+        "ccgp": true
+      },
+      {
+        "name": "地方更正",
+        "url": "https://www.ccgp.gov.cn/cggg/dfgg/gzgg/index.htm",
+        "ccgp": true,
+        "kind": "更正"
+      },
+      {
+        "name": "中央采购",
+        "url": "https://www.ccgp.gov.cn/cggg/zygg/index.htm",
+        "ccgp": true
+      },
+      {
+        "name": "中央更正",
+        "url": "https://www.ccgp.gov.cn/cggg/zygg/gzgg/index.htm",
+        "ccgp": true,
+        "kind": "更正"
+      },
+      {
+        "name": "采购意向查询",
+        "url": "https://cgyx.ccgp.gov.cn/cgyx/pub/pubSearch",
+        "kind": "采购意向",
+        "render": true
+      }
+    ]
+  },
+  {
+    "id": "cn-gg",
+    "name": "全国公共资源交易平台",
+    "region": "",
+    "channels": [
+      {
+        "name": "政府采购交易公开",
+        "url": "https://www.ggzy.gov.cn/deal/dealList.html?HEADER_DEAL_TYPE=02",
+        "browser_list": true,
+        "selector": ".publicont h4 a[href*='/information/deal/']",
+        "next": "#paging a.a_righta:has-text('下一页')",
+        "render": true,
+        "actions": [],
+        "national": true,
+        "row_class": "publicont"
+      }
+    ]
+  },
+  {
+    "id": "zcy",
+    "name": "政采云公开公告",
+    "region": "",
+    "supplement": true,
+    "enabled": false,
+    "channels": [
+      {
+        "name": "公开栏目",
+        "url": "https://www.zcygov.cn/",
+        "render": true,
+        "discover": true
+      }
+    ]
+  },
+  {
+    "id": "nb",
+    "name": "宁波市阳光采购服务平台",
+    "region": "浙江",
+    "supplement": true,
+    "channels": [
+      {
+        "name": "采购公告",
+        "url": "https://ygcg.nbcqjy.org/list?class=2&noticeType=21&type=2",
+        "browser_list": true,
+        "selector": ".z_detail_content a.z_list_title_span[href*=\"bulletinId=\"]:has(.bulletin_title)",
+        "next": ".z_detail_content .ant-pagination-next:visible:not(.ant-pagination-disabled)",
+        "render": true,
+        "actions": [],
+        "min_title": 5,
+        "kind": "招标",
+        "title_selector": ".bulletin_title:last-child",
+        "published_selector": ":scope > div:last-child",
+        "number_selector": "a .bulletin_title:nth-child(2)"
+      },
+      {
+        "name": "变更公告",
+        "url": "https://ygcg.nbcqjy.org/list?class=2&noticeType=23&type=2",
+        "browser_list": true,
+        "selector": ".z_detail_content a.z_list_title_span[href*=\"bulletinId=\"]:has(.bulletin_title)",
+        "next": ".z_detail_content .ant-pagination-next:visible:not(.ant-pagination-disabled)",
+        "render": true,
+        "actions": [],
+        "min_title": 5,
+        "kind": "更正",
+        "title_selector": ".bulletin_title:last-child",
+        "published_selector": ":scope > div:last-child",
+        "number_selector": "a .bulletin_title:nth-child(2)"
+      }
+    ]
+  },
+  {
+    "id": "fj-energy",
+    "name": "福建能源石化集团阳光采购",
+    "region": "福建",
+    "supplement": true,
+    "channels": [
+      {
+        "name": "采购公告",
+        "url": "https://nhygcg.fjshgx.com/freecms/site/bjs/cgxx/index.html",
+        "browser_list": true,
+        "selector": "li a[href*=\"/ggxx/info/\"]",
+        "next": "#pagination li:text-is(\">\"):not(.disabled)",
+        "render": true,
+        "actions": [
+          {
+            "scope": "li[codes]",
+            "text": "采购公告"
+          }
+        ],
+        "min_title": 5,
+        "kind": "招标",
+        "title_selector": "span[title]",
+        "published_selector": ":scope > a > span:last-child",
+        "jump_selector": "#pagination input"
+      },
+      {
+        "name": "采购公告变更",
+        "url": "https://nhygcg.fjshgx.com/freecms/site/bjs/cgxx/index.html",
+        "browser_list": true,
+        "selector": "li a[href*=\"/ggxx/info/\"]",
+        "next": "#pagination li:text-is(\">\"):not(.disabled)",
+        "render": true,
+        "actions": [
+          {
+            "scope": "li[codes]",
+            "text": "采购公告变更"
+          }
+        ],
+        "min_title": 5,
+        "kind": "更正",
+        "title_selector": "span[title]",
+        "published_selector": ":scope > a > span:last-child",
+        "jump_selector": "#pagination input"
+      },
+      {
+        "name": "澄清公告",
+        "url": "https://nhygcg.fjshgx.com/freecms/site/bjs/cgxx/index.html",
+        "browser_list": true,
+        "selector": "li a[href*=\"/ggxx/info/\"]",
+        "next": "#pagination li:text-is(\">\"):not(.disabled)",
+        "render": true,
+        "actions": [
+          {
+            "scope": "li[codes]",
+            "text": "澄清公告"
+          }
+        ],
+        "min_title": 5,
+        "kind": "更正",
+        "title_selector": "span[title]",
+        "published_selector": ":scope > a > span:last-child",
+        "jump_selector": "#pagination input"
+      }
+    ]
+  },
+  {
+    "id": "sh-soe",
+    "name": "上海交易平台国企采购",
+    "region": "上海",
+    "supplement": true,
+    "channels": [
+      {
+        "name": "招标公告/资格预审公告",
+        "url": "https://ljsca.shggzy.com/gqcg",
+        "browser_list": true,
+        "selector": "#allList li[onclick]",
+        "next": ".layui-laypage-next:not(.layui-disabled)",
+        "render": true,
+        "actions": [
+          {
+            "scope": ".select_ul1",
+            "text": "招标公告/资格预审公告"
+          }
+        ],
+        "min_title": 5,
+        "kind": "招标",
+        "title_selector": ".cs-span2",
+        "published_selector": ":scope > span:last-child"
+      },
+      {
+        "name": "变更公告",
+        "url": "https://ljsca.shggzy.com/gqcg",
+        "browser_list": true,
+        "selector": "#allList li[onclick]",
+        "next": ".layui-laypage-next:not(.layui-disabled)",
+        "render": true,
+        "actions": [
+          {
+            "scope": ".select_ul1",
+            "text": "变更公告"
+          }
+        ],
+        "min_title": 5,
+        "kind": "更正",
+        "title_selector": ".cs-span2",
+        "published_selector": ":scope > span:last-child"
+      },
+      {
+        "name": "招标计划/采购意向",
+        "url": "https://ljsca.shggzy.com/gqcg",
+        "browser_list": true,
+        "selector": "#allList li[onclick]",
+        "next": ".layui-laypage-next:not(.layui-disabled)",
+        "render": true,
+        "actions": [
+          {
+            "scope": ".select_ul1",
+            "text": "招标计划/采购意向"
+          }
+        ],
+        "min_title": 5,
+        "kind": "采购意向",
+        "title_selector": ".cs-span2",
+        "published_selector": ":scope > span:last-child"
+      }
+    ]
+  },
+  {
+    "id": "xm-public",
+    "name": "厦门市公共资源交易网",
+    "region": "福建",
+    "supplement": true,
+    "channels": [
+      {
+        "name": "厦门政府采购项目公告",
+        "url": "https://xmzyjy.cn/transactionInfo.html?tab=%E6%94%BF%E5%BA%9C%E9%87%87%E8%B4%AD",
+        "adapter": "xm-purchase",
+        "data_type": "quali_inquery_ann",
+        "kind": "招标",
+        "render": true,
+        "render_detail": true,
+        "detail_selector": "#noticeArea"
+      },
+      {
+        "name": "厦门政府采购更正",
+        "url": "https://xmzyjy.cn/transactionInfo.html?tab=%E6%94%BF%E5%BA%9C%E9%87%87%E8%B4%AD",
+        "adapter": "xm-purchase",
+        "data_type": "correction_item",
+        "kind": "更正",
+        "render": true,
+        "render_detail": true,
+        "detail_selector": "#noticeArea"
+      }
+    ]
+  },
+  {
+    "id": "fj-yjt",
+    "name": "福建省应急管理厅",
+    "region": "福建",
+    "supplement": true,
+    "channels": [
+      {
+        "name": "本部门政府采购",
+        "url": "https://yjt.fujian.gov.cn/zwgk/czzj_gb/zfcg/",
+        "browser_list": true,
+        "selector": ".list_base.list_base_date_01:not([style*='display: none']) > ul:not([style*='display: none']) > li > a[href*='/t20']",
+        "next": ".page_tools li.next:not(.disabled) a:visible",
+        "ready_selector": ".page_tools li.next:not([ms-if]):visible",
+        "pager_links": ".page_tools",
+        "min_title": 5,
+        "published_selector": "span",
+        "detail_selector": ".article_content"
+      }
+    ]
+  },
+  {
+    "id": "fj-zjt",
+    "name": "福建省住房和城乡建设厅",
+    "region": "福建",
+    "supplement": true,
+    "channels": [
+      {
+        "name": "本部门采购公告及意向",
+        "url": "https://zjt.fujian.gov.cn/xxgk/zjxx/zbcg/zbggs/",
+        "browser_list": true,
+        "selector": ".gl_list1 > div:not([style*='display: none']) > ul:not([style*='display: none']) > li > a[href*='/t20']",
+        "next": ".fy_list_04 a.next:not(.nextStop):visible",
+        "ready_selector": ".fy_list_04 a.next:visible",
+        "pager_links": ".fy_list_04",
+        "min_title": 5,
+        "published_selector": "span",
+        "detail_selector": "#detailCont"
+      }
+    ]
+  }
+]

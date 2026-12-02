@@ -1,0 +1,7 @@
+.venv/
+.python/
+.uv-cache/
+.browser/
+data/
+.env
+__pycache__/

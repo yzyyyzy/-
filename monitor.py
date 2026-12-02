@@ -1,0 +1,734 @@
+import argparse
+import asyncio
+import base64
+import json
+import logging
+import os
+import re
+from datetime import datetime, timedelta
+from hashlib import sha256
+from hmac import digest
+from logging.handlers import RotatingFileHandler
+from urllib.parse import urlsplit
+
+import httpx
+
+from collector import Fetcher, check_attachments, detail_body, needs_attachment_check, read_sources, scan_list, shanghai_notice_path
+from notice_fields import merge_attachment
+from storage import ROOT, connection, encode, ingest, initialize, now, reminders, review_fujian_link, stamp
+
+LOG = logging.getLogger("monitor")
+PARSER_REVISION = 3
+HISTORY_LIMIT = 80
+SHANGHAI_HISTORY = ("sh-cg:0", "sh-cg:1", "sh-gg:0")
+DATED_PROCUREMENT = ("zj-procurement", "sh-procurement")
+FEISHU_URL = re.compile(r"https://open\.(?:feishu\.cn|larksuite\.com)/open-apis/bot/v2/hook/[A-Za-z0-9-]+")
+
+
+def settings():
+    file = ROOT / ".env"
+    result = {}
+    if file.is_file():
+        for line in file.read_text(encoding="utf-8-sig").splitlines():
+            key, separator, value = line.partition("=")
+            if separator and key.strip() in ("FEISHU_WEBHOOK", "FEISHU_SECRET", "EVENT_WEBHOOK", "EVENT_SECRET"):
+                result[key.strip()] = value.strip()
+    for key in ("FEISHU_WEBHOOK", "FEISHU_SECRET", "EVENT_WEBHOOK", "EVENT_SECRET"):
+        result[key] = os.getenv(key, result.get(key, ""))
+    return result
+
+
+def targets(config):
+    result = {}
+    if FEISHU_URL.fullmatch(config["FEISHU_WEBHOOK"]) and config["FEISHU_SECRET"]:
+        result["飞书"] = config["FEISHU_WEBHOOK"]
+    if config["EVENT_WEBHOOK"].startswith("https://"):
+        result["Webhook"] = config["EVENT_WEBHOOK"]
+    return result
+
+
+def feishu_setup_status(config):
+    webhook = config["FEISHU_WEBHOOK"]
+    if not webhook:
+        return "请在本机 .env 中填写飞书群自定义机器人的 Webhook 地址。"
+    if not FEISHU_URL.fullmatch(webhook):
+        try:
+            host = urlsplit(webhook).hostname
+        except ValueError:
+            host = None
+        if host == "oapi.dingtalk.com":
+            return "检测到钉钉机器人地址。请换成飞书群自定义机器人的 Webhook，并填写同一个飞书机器人的签名密钥。"
+        return "Webhook 地址格式不符。请从飞书群的自定义机器人设置中重新复制完整地址。"
+    if not config["FEISHU_SECRET"]:
+        return "已识别飞书 Webhook，请补填该机器人的签名密钥。"
+    return "已启用飞书"
+
+
+def source_list():
+    for source in read_sources():
+        for index, channel in enumerate(source["channels"]):
+            yield f"{source['id']}:{index}", source, channel
+
+
+def states():
+    with connection() as db:
+        saved = {row["id"]: json.loads(row["data"]) for row in db.execute("SELECT * FROM channels")}
+        counts = {row["channel"]: row for row in db.execute(
+            """SELECT channel,count(*) total,sum(attempts>0) failures,sum(priority=1) history,
+               min(CASE WHEN priority=0 THEN first_found END) oldest_live
+               FROM detail_jobs GROUP BY channel""")}
+        backfills = {row["channel"]: row for row in db.execute(
+            """SELECT channel,count(*) total,min(lower_bound) oldest,max(upper_bound) newest,max(error) error,
+               sum(coalesce(error,'') NOT IN ('','最新列表已入队，剩余范围待补采')) retrying,
+               min(CASE WHEN silent=0 OR json_extract(cursor,'$.live_window')=1 THEN lower_bound END) oldest_live_gap
+               FROM backfill_jobs GROUP BY channel""")}
+    return [dict(id=key, source=source["name"], name=channel["name"], url=channel["url"], enabled=source.get("enabled", True),
+                 kind=channel.get("kind", "自动识别"), pending_details=counts[key]["total"] if key in counts else 0,
+                 detail_failures=counts[key]["failures"] if key in counts else 0,
+                 pending_history=counts[key]["history"] if key in counts else 0,
+                 backfill_blocked=bool(key in backfills and key in counts and counts[key]["history"] >= HISTORY_LIMIT),
+                 oldest_live_detail=counts[key]["oldest_live"] if key in counts else None,
+                 coverage_through=min(saved[key]["last_complete_scan"], backfills[key]["oldest_live_gap"])
+                 if saved.get(key, {}).get("last_complete_scan") and key in backfills and backfills[key]["oldest_live_gap"]
+                 else saved.get(key, {}).get("last_complete_scan"),
+                 backfill=dict(backfills[key]) if key in backfills else None, **saved.get(key, {}))
+            for key, source, channel in source_list()]
+
+
+def state_save(key, state):
+    with connection() as db:
+        write_state(db, key, state)
+
+
+def write_state(db, key, state):
+    db.execute("INSERT INTO channels VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=json_patch(channels.data,excluded.data)",
+               (key, encode(state)))
+
+
+def failure_type(error):
+    message = str(error).lower()
+    if "验证码" in message:
+        return "captcha"
+    if any(label in message for label in ("certificate", "err_cert_", "证书")):
+        return "certificate"
+    if "404" in message:
+        return "pagination"
+    return "temporary"
+
+
+def enqueue(db, key, rows, first_found, priority, *, silent=False):
+    for row in rows:
+        if key.startswith("fj-gg:") and db.execute(
+            "SELECT 1 FROM fujian_link_reviews WHERE url=? AND correct_url IS NOT NULL", (row["url"],)
+        ).fetchone():
+            continue
+        if key == "sh-gg:0" and keep_shanghai_job(db, key, row, priority, first_found, silent):
+            continue
+        old = db.execute("SELECT data FROM notices WHERE url=?", (row["url"],)).fetchone()
+        waiting = db.execute("SELECT priority,data FROM detail_jobs WHERE channel=? AND url=?", (key, row["url"])).fetchone()
+        job_priority = priority
+        if old:
+            previous = json.loads(old["data"])
+            unchanged = same_release(row, previous)
+            if (previous.get("parser_revision") == PARSER_REVISION and unchanged and
+                    previous.get("fetched_at", "") >= stamp(datetime.fromisoformat(first_found) - timedelta(hours=1))):
+                continue
+            if unchanged:
+                job_priority = 2
+        data = dict(row, silent=silent)
+        if waiting:
+            queued = json.loads(waiting["data"])
+            # Unchanged listings keep their retry timing and existing metadata.
+            if same_release(row, queued):
+                data = dict(queued if job_priority >= waiting["priority"] else row,
+                            silent=silent and queued.get("silent", False))
+                job_priority = min(job_priority, waiting["priority"])
+                if data == queued and job_priority == waiting["priority"]:
+                    continue
+            elif not row.get("published") or (queued.get("published") or "") > row["published"]:
+                continue
+            else:
+                db.execute("""UPDATE detail_jobs SET first_found=?,next_try=?,attempts=0,error=NULL
+                              WHERE channel=? AND url=?""", (first_found, first_found, key, row["url"]))
+        db.execute("""INSERT INTO detail_jobs(channel,url,data,priority,first_found,next_try)
+                      VALUES(?,?,?,?,?,?) ON CONFLICT(channel,url) DO UPDATE SET
+                      data=excluded.data,priority=excluded.priority""",
+                   (key, row["url"], encode(data), job_priority, first_found, first_found))
+
+
+def keep_shanghai_job(db, key, row, priority, first_found, silent):
+    parts = urlsplit(row["url"])
+    if parts.hostname != "ljsca.shggzy.com" or not re.fullmatch(r"/jyxxzcgg/\d+", parts.path):
+        return False
+    canonical = f"{parts.scheme}://{parts.netloc}{shanghai_notice_path(parts.path)}"
+    stored = db.execute("""SELECT data FROM notices WHERE source='sh-gg' AND url<>?
+                           AND (url=? OR url GLOB ?) ORDER BY first_seen DESC LIMIT 1""",
+                        (row["url"], canonical, canonical + "[?]*")).fetchone()
+    if stored and same_release(row, json.loads(stored["data"])):
+        return True
+    task = db.execute("""SELECT url,data,priority,attempts FROM detail_jobs
+                         WHERE channel=? AND url<>? AND (url=? OR url GLOB ?)
+                         ORDER BY priority,first_found LIMIT 1""",
+                      (key, row["url"], canonical, canonical + "[?]*")).fetchone()
+    if not task or not same_release(row, json.loads(task["data"])):
+        return False
+    queued = json.loads(task["data"])
+    if queued.get("attachment_check") or db.execute("SELECT 1 FROM detail_jobs WHERE channel=? AND url=?",
+                                                   (key, row["url"])).fetchone():
+        return True
+    if task["attempts"]:
+        db.execute("""UPDATE detail_jobs SET url=?,data=?,priority=?,next_try=?,attempts=0,error=NULL
+                      WHERE channel=? AND url=?""",
+                   (row["url"], encode(dict(row, silent=silent and queued.get("silent", False))),
+                    min(priority, task["priority"]), first_found, key, task["url"]))
+    elif priority < task["priority"] or (queued.get("silent") and not silent):
+        db.execute("UPDATE detail_jobs SET priority=?,data=? WHERE channel=? AND url=?",
+                   (min(priority, task["priority"]), encode(dict(queued, silent=silent and queued.get("silent", False))),
+                    key, task["url"]))
+    return True
+
+
+def same_release(row, previous):
+    published = row.get("published")
+    earlier = previous.get("published") or ""
+    return not published or earlier == published or (row.get("published_precision") == "date" and earlier[:10] == published[:10])
+
+
+async def capture(fetcher, key, source, channel, state, config):
+    started = now()
+    at = stamp(started)
+    baseline = state.get("baseline", at)
+    previous = state.get("last_list")
+    cutoff = (datetime.fromisoformat(previous) - timedelta(minutes=20) if previous
+              else datetime.fromisoformat(baseline) - timedelta(minutes=30))
+    state_save(key, dict(baseline=baseline, last_attempt=at, status="采集中"))
+    status = {"count": 0, "status": "正常", "error": "", "error_type": "", "failures": 0}
+    delay = 15 if source.get("supplement") else 5
+    seen = set()
+    initial = not state.get("history_initialized")
+    pristine = "baseline" not in state
+    lower = stamp(cutoff)
+    cursor = {"live_window": True}
+    if channel.get("adapter") == "zj-trade":
+        cursor["query_end"] = started.strftime("%Y-%m-%d %H:%M:%S")
+    elif channel.get("adapter") in DATED_PROCUREMENT:
+        cursor["query_end"] = at
+    checkpoint = (key, lower, at)
+
+    def discovered(rows):
+        nonlocal initial
+        fresh = [row for row in rows if row["url"] not in seen]
+        with connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            enqueue(db, key, fresh, stamp(), 0, silent=pristine)
+            if initial:
+                history_from = stamp(datetime.fromisoformat(baseline) - timedelta(days=7))
+                add_backfill(db, key, history_from, baseline, True)
+                write_state(db, key, dict(history_initialized=True))
+            db.execute("""INSERT INTO backfill_jobs(channel,lower_bound,upper_bound,silent,cursor,next_try)
+                VALUES(?,?,?,?,?,?) ON CONFLICT(channel,lower_bound,upper_bound) DO UPDATE SET
+                cursor=excluded.cursor,next_try=excluded.next_try""",
+                       (*checkpoint, pristine, encode(cursor), stamp(now() + timedelta(minutes=3))))
+            write_state(db, key, dict(last_list=stamp()))
+        initial = False
+        seen.update(row["url"] for row in fresh)
+
+    complete = False
+    try:
+        rows, incomplete = await scan_list(fetcher, channel, cutoff, page_limit=2, cursor=cursor, on_page=discovered)
+        if not rows and not cursor.get("recognized"):
+            raise ValueError(cursor.get("blocked") or "未识别公开公告列表")
+        if any(row["url"] not in seen for row in rows) or not seen:
+            discovered(rows)
+        status.update(history_initialized=True, count=len(rows), error_type="")
+        complete = not incomplete
+        if incomplete:
+            status.update(status="部分可用", error=cursor.get("blocked") or "最新列表已入队，剩余范围待补采")
+        elif channel.get("national"):
+            status.update(last_target_scan=at, target_status="发现目标地区公告" if rows else "暂无目标地区公告")
+            if not rows:
+                status["status"] = status["target_status"]
+    except Exception as exc:
+        status.update(status="部分可用" if cursor.get("recognized") or seen else "不可用",
+                      error=str(exc)[:320], count=len(seen))
+    if status["error"] and (cursor.get("blocked") or not status.get("history_initialized")):
+        failures = state.get("failures", 0) + 1
+        category = failure_type(status["error"])
+        status.update(error_type=category, failures=failures)
+        if category in ("captcha", "certificate"):
+            status["status"] = "覆盖缺口"
+        if category in ("captcha", "certificate"):
+            delay = 60
+        else:
+            delay = min(2 ** min(failures - 1, 6), 60)
+    if complete:
+        status["last_complete_scan"] = at
+    status["next_at"] = stamp(max(started + timedelta(minutes=delay), now() + timedelta(seconds=15)))
+    with connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        if complete:
+            db.execute("DELETE FROM backfill_jobs WHERE channel=? AND lower_bound=? AND upper_bound=?", checkpoint)
+        else:
+            if not cursor.get("recognized"):
+                add_backfill(db, key, lower, at, pristine)
+            backfill_error = status["error"]
+            if (channel.get("adapter") in DATED_PROCUREMENT or channel.get("stable_shanghai_id")) and not status["error_type"]:
+                backfill_error = ""
+            db.execute("""UPDATE backfill_jobs SET next_try=?,error=?
+                WHERE channel=? AND lower_bound=? AND upper_bound=?""",
+                       (status["next_at"] if status["error_type"] else stamp(), backfill_error, *checkpoint))
+        write_state(db, key, status)
+    LOG.info("%s %s %s (%s)", source["name"], channel["name"], status["status"], status["count"])
+
+
+def add_backfill(db, key, lower, upper, silent):
+    pending = db.execute("""SELECT id,lower_bound,upper_bound FROM backfill_jobs
+        WHERE channel=? AND silent=? AND cursor='{}' AND lower_bound<=? AND upper_bound>=?
+        ORDER BY id LIMIT 1""", (key, silent, upper, lower)).fetchone()
+    if pending:
+        # Merge overlapping ranges only before scanning has started.
+        updated = db.execute("""UPDATE OR IGNORE backfill_jobs SET lower_bound=?,upper_bound=? WHERE id=?""",
+                             (min(lower, pending["lower_bound"]), max(upper, pending["upper_bound"]), pending["id"]))
+        if updated.rowcount:
+            return
+    db.execute("""INSERT OR IGNORE INTO backfill_jobs(channel,lower_bound,upper_bound,silent,cursor,next_try)
+                  VALUES(?,?,?,?,?,?)""", (key, lower, upper, silent, "{}", stamp()))
+
+
+async def backfill_step(fetcher, job, channel):
+    cursor = json.loads(job["cursor"])
+    cursor.pop("blocked", None)
+    failures = cursor.pop("failures", 0)
+    # Older cursors recorded only the next page. Recheck the prior page when
+    # its index is known, or restart from the listing when only a URL remains.
+    if "confirmed_queue" not in cursor:
+        cursor.pop("queue", None)
+    if "confirmed_page" not in cursor and cursor.get("page", 0):
+        cursor["confirmed_page"] = cursor["page"] - 1
+    lower = datetime.fromisoformat(job["lower_bound"])
+    upper = datetime.fromisoformat(job["upper_bound"])
+    interval = (job["id"], job["lower_bound"], job["upper_bound"])
+
+    def discovered(rows):
+        with connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            enqueue(db, job["channel"], rows, stamp(), 1, silent=bool(job["silent"]))
+            db.execute("""UPDATE backfill_jobs SET cursor=? WHERE id=? AND lower_bound=? AND upper_bound=?""",
+                       (encode(cursor), *interval))
+            write_state(db, job["channel"], dict(last_backfill_list=stamp()))
+
+    try:
+        rows, incomplete = await scan_list(fetcher, channel, lower, page_limit=1, cursor=cursor, until=upper,
+                                           on_page=discovered)
+        if not rows and not cursor.get("recognized") and not cursor.get("blocked"):
+            raise ValueError("待补范围没有可识别列表")
+        error = cursor.pop("blocked", "")
+    except Exception as exc:
+        rows, incomplete, error = [], True, str(exc)[:220]
+    with connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        enqueue(db, job["channel"], rows, stamp(), 1, silent=bool(job["silent"]))
+        current = db.execute("SELECT lower_bound,upper_bound FROM backfill_jobs WHERE id=?", (job["id"],)).fetchone()
+        if not current or tuple(current) != (job["lower_bound"], job["upper_bound"]):
+            return
+        if incomplete:
+            if error:
+                cursor["failures"] = failures + 1
+            delay = (3600 if failure_type(error) in ("captcha", "certificate")
+                     else min(60 * 2 ** min(failures, 6), 3600)) if error else 20
+            db.execute("UPDATE backfill_jobs SET cursor=?,next_try=?,error=? WHERE id=?",
+                       (encode(cursor), stamp(now() + timedelta(seconds=delay)), error, job["id"]))
+        else:
+            db.execute("DELETE FROM backfill_jobs WHERE id=?", (job["id"],))
+            saved = db.execute("SELECT data FROM channels WHERE id=?", (job["channel"],)).fetchone()
+            if saved and (not job["silent"] or cursor.get("live_window")):
+                state = json.loads(saved["data"])
+                upper = job["upper_bound"]
+                update = dict(last_complete_scan=max(state.get("last_complete_scan", ""), upper))
+                is_latest = upper == state.get("last_attempt") and state.get("status") == "部分可用"
+                if (channel.get("adapter") in DATED_PROCUREMENT or channel.get("stable_shanghai_id")) and is_latest:
+                    update.update(status="正常", error="", error_type="", failures=0)
+                if channel.get("national") and upper >= state.get("last_target_scan", ""):
+                    target_status = "发现目标地区公告" if rows or cursor.get("target_seen") else "暂无目标地区公告"
+                    update.update(last_target_scan=upper, target_status=target_status)
+                    if is_latest:
+                        update.update(status="正常" if cursor.get("target_seen") or rows else target_status, error="", error_type="")
+                write_state(db, job["channel"], update)
+
+
+async def process_detail(fetcher, job, source, channel, config):
+    row = json.loads(job["data"])
+    key = job["channel"]
+    try:
+        if row.get("attachment_check"):
+            await process_attachments(fetcher, job, row, config)
+            return
+        item = await detail_body(fetcher, row, source, channel)
+        item.update(fetched_at=stamp(), parser_revision=PARSER_REVISION, list_first_seen=job["first_found"])
+        with connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            queued = db.execute("SELECT data FROM detail_jobs WHERE channel=? AND url=?", (key, job["url"])).fetchone()
+            if not queued or queued["data"] != job["data"]:
+                return
+            old = db.execute("SELECT data FROM notices WHERE url=?", (item["url"],)).fetchone()
+            state_row = db.execute("SELECT data FROM channels WHERE id=?", (key,)).fetchone()
+            state = json.loads(state_row["data"]) if state_row else {}
+            if old:
+                old_item = json.loads(old["data"])
+                upgraded = old_item.get("parser_revision") != PARSER_REVISION
+                item["list_first_seen"] = old_item.get("list_first_seen") or item["list_first_seen"]
+                reuse_attachment_fields(item, old_item)
+            else:
+                upgraded = False
+            published = item["published"]
+            baseline = state.get("baseline", "")
+            if item.get("published_precision") == "date":
+                published, baseline = published[:10], baseline[:10]
+            initial_history = not old and published < baseline
+            item["ingested_at"] = stamp()
+            replaced = item["url"] != job["url"]
+            existing_bad = replaced and db.execute("SELECT 1 FROM notices WHERE url=?", (job["url"],)).fetchone()
+            if source["id"] == "fj-gg":
+                db.execute("DELETE FROM fujian_link_reviews WHERE url=? AND correct_url IS NULL", (item["url"],))
+            silent = upgraded or row.get("silent", False) or initial_history or bool(existing_bad)
+            ingest(db, item, source["id"], silent, tuple(targets(config)))
+            if existing_bad:
+                review_fujian_link(db, job["url"], item["url"])
+                return
+            if replaced:
+                db.execute("DELETE FROM detail_jobs WHERE channel=? AND url=?", (key, job["url"]))
+                return
+            if needs_attachment_check(item) and not item.get("attachment_checked_at"):
+                check = dict(attachment_check=True, fetched_at=item["fetched_at"], published=item["published"],
+                             silent=silent or (job["priority"] == 2 and bool(old)))
+                db.execute("""UPDATE detail_jobs SET data=?,priority=2,attempts=0,error=NULL,next_try=?
+                              WHERE channel=? AND url=?""", (encode(check), stamp(), key, job["url"]))
+            else:
+                db.execute("DELETE FROM detail_jobs WHERE channel=? AND url=?", (key, job["url"]))
+            db.execute("UPDATE channels SET data=json_patch(data,?) WHERE id=?",
+                       (encode(dict(last_ingest=item["ingested_at"])), key))
+    except Exception as exc:
+        retry = min(45 * 2 ** min(job["attempts"], 7), 3600)
+        with connection() as db:
+            db.execute("UPDATE detail_jobs SET attempts=attempts+1,next_try=?,error=? WHERE channel=? AND url=? AND data=?",
+                       (stamp(now() + timedelta(seconds=retry)), str(exc)[:220], key, job["url"], job["data"]))
+
+
+def reuse_attachment_fields(item, previous):
+    if not item.get("attachments") or not same_release(item, previous) or item["attachments"] != previous.get("attachments"):
+        return
+    proofs = {key: proof for key, proof in previous.get("evidence", {}).items() if proof.get("origin") == "PDF 附件"}
+    merge_attachment(item, {"evidence": proofs, **{key: previous.get(key) for key in proofs}})
+    if not item.get("buyer") and previous.get("buyer_attachment"):
+        item.update(buyer=previous.get("buyer"), buyer_attachment=previous["buyer_attachment"])
+    checked = previous.get("attachment_checked_at", "")
+    if checked >= stamp(now() - timedelta(days=1)):
+        item["attachment_checked_at"] = checked
+
+
+async def process_attachments(fetcher, job, row, config):
+    params = (job["channel"], job["url"], job["data"])
+    with connection() as db:
+        snapshot = db.execute("SELECT source,data FROM notices WHERE url=?", (job["url"],)).fetchone()
+        item = json.loads(snapshot["data"]) if snapshot else {}
+        if not snapshot or any(item.get(key) != row[key] for key in ("fetched_at", "published")):
+            db.execute("DELETE FROM detail_jobs WHERE channel=? AND url=? AND data=?", params)
+            return
+    failures = await check_attachments(fetcher, item)
+    retry = bool(failures and needs_attachment_check(item) and job["attempts"] < 3)
+    with connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        current = db.execute("SELECT data FROM notices WHERE url=?", (job["url"],)).fetchone()
+        waiting = db.execute("SELECT data FROM detail_jobs WHERE channel=? AND url=?", params[:2]).fetchone()
+        if not waiting or waiting["data"] != job["data"]:
+            return
+        if current and current["data"] == snapshot["data"]:
+            if not retry:
+                item["attachment_checked_at"] = stamp()
+            ingest(db, item, snapshot["source"], row["silent"], tuple(targets(config)), enrichment=True)
+        if retry and current and current["data"] == snapshot["data"]:
+            delay = 60 * 2 ** job["attempts"]
+            db.execute("""UPDATE detail_jobs SET attempts=attempts+1,next_try=?,error=?
+                          WHERE channel=? AND url=? AND data=?""",
+                       (stamp(now() + timedelta(seconds=delay)), str(failures[0])[:220], *params))
+        else:
+            db.execute("DELETE FROM detail_jobs WHERE channel=? AND url=? AND data=?", params)
+
+
+async def send_due(config):
+    destinations = targets(config)
+    with connection() as db:
+        reminders(db, tuple(destinations))
+        pending = db.execute("""SELECT d.*, e.kind, e.data FROM deliveries d JOIN events e ON e.id=d.event_id
+                              WHERE d.sent IS NULL AND d.next_try<=? ORDER BY d.event_id LIMIT 30""",
+                             (stamp(),)).fetchall()
+    async with httpx.AsyncClient(timeout=10) as client:
+        for row in pending:
+            channel = row["channel"]
+            if channel not in destinations:
+                continue
+            item = json.loads(row["data"])
+            with connection() as db:
+                invalid = db.execute("SELECT reason FROM fujian_link_reviews WHERE url=?",
+                                     (item.get("source_url") or item.get("url"),)).fetchone()
+                if invalid:
+                    db.execute("UPDATE deliveries SET sent=?,error=? WHERE event_id=? AND channel=? AND sent IS NULL",
+                               (stamp(), "已取消，" + invalid["reason"], row["event_id"], channel))
+            if invalid:
+                continue
+            if row["kind"] == "截止预警":
+                with connection() as db:
+                    project = db.execute("SELECT p.data,p.subscribed FROM projects p JOIN events e ON e.project_id=p.id WHERE e.id=?",
+                                         (row["event_id"],)).fetchone()
+                latest = json.loads(project["data"])
+                if (not project["subscribed"] or latest.get("status") == "终止" or
+                    item["deadline"] != latest.get("deadline") or item["deadline"] <= stamp()):
+                    with connection() as db:
+                        db.execute("UPDATE deliveries SET sent=?,error=? WHERE event_id=? AND channel=?",
+                                   (stamp(), "已取消，截止已调整或已过期", row["event_id"], channel))
+                    continue
+            try:
+                if channel == "飞书":
+                    sent_at = str(int(now().timestamp()))
+                    signature = base64.b64encode(digest(f"{sent_at}\n{config['FEISHU_SECRET']}".encode(), b"", "sha256")).decode()
+                    lines = [f"【{row['kind']}】{item['title']}", f"地区：{item.get('region') or '待核'}",
+                             f"预算：{item.get('budget') if item.get('budget') is not None else '待核'}",
+                             f"采购人：{item.get('buyer') or '待核'}", f"截止：{item.get('deadline') or '待核'}"]
+                    lines.extend(f"{key}：{str(before or '待核')[:280]} → {str(after or '待核')[:280]}"
+                                 for key, (before, after) in item.get("changes", {}).items())
+                    lines.append(item.get("source_url") or item["url"])
+                    response = await client.post(destinations[channel], json={
+                        "timestamp": sent_at, "sign": signature, "msg_type": "text", "content": {"text": "\n".join(lines)}})
+                    response.raise_for_status()
+                    if response.json().get("code", response.json().get("StatusCode")) != 0:
+                        raise ValueError(f"飞书业务状态 {response.json().get('code', '未知')}")
+                else:
+                    body = encode(dict(id=row["event_id"], kind=row["kind"], notice=item)).encode()
+                    signature = digest(config["EVENT_SECRET"].encode(), body, sha256).hex()
+                    response = await client.post(destinations[channel], content=body,
+                                                 headers={"Content-Type": "application/json",
+                                                          "X-Event-Id": str(row["event_id"]), "X-Signature": signature})
+                    response.raise_for_status()
+            except Exception as exc:
+                error = f"HTTP {exc.response.status_code}" if isinstance(exc, httpx.HTTPStatusError) else (str(exc) if isinstance(exc, ValueError) else type(exc).__name__)
+                delay = min(30 * 2 ** min(row["attempts"], 7), 3600)
+                with connection() as db:
+                    db.execute("UPDATE deliveries SET attempts=attempts+1, next_try=?, error=? WHERE event_id=? AND channel=?",
+                               (stamp(now() + timedelta(seconds=delay)), error[:120], row["event_id"], channel))
+            else:
+                with connection() as db:
+                    db.execute("UPDATE deliveries SET attempts=attempts+1, sent=?, error=NULL WHERE event_id=? AND channel=?",
+                               (stamp(), row["event_id"], channel))
+
+
+async def poll(force=False):
+    config = settings()
+    state_by_key = {item["id"]: item for item in states()}
+    groups = {}
+    for key, source, channel in source_list():
+        previous = {k: v for k, v in state_by_key[key].items()
+                    if k not in ("id", "source", "name", "url", "enabled", "kind", "pending_details", "detail_failures", "backfill")}
+        if source.get("enabled", True) and (force or previous.get("next_at", "") <= stamp()):
+            groups.setdefault(source["id"], []).append((key, source, channel, previous))
+    gate = asyncio.Semaphore(4)
+
+    async def run_group(entries):
+        async with gate, Fetcher() as fetcher:
+            for key, source, channel, state in entries:
+                await capture(fetcher, key, source, channel, state, config)
+
+    await asyncio.gather(*(run_group(group) for group in groups.values()))
+    channels = {key: (source, channel) for key, source, channel in source_list() if source.get("enabled", True)}
+    with connection() as db:
+        work = db.execute("""WITH ranked AS (
+            SELECT *,row_number() OVER (PARTITION BY channel ORDER BY next_try,url) rank
+            FROM detail_jobs WHERE priority=0 AND next_try<=?
+        ) SELECT * FROM ranked WHERE rank=1""", (stamp(),)).fetchall()
+
+    async def checked(job):
+        if job["channel"] not in channels:
+            return
+        source, channel = channels[job["channel"]]
+        async with gate, Fetcher() as fetcher:
+            await process_detail(fetcher, job, source, channel, config)
+
+    await asyncio.gather(*(checked(job) for job in work))
+
+
+async def schedule():
+    active = {}
+    gate = asyncio.Semaphore(6)
+    source_gates = {}
+
+    async def run(key, source, channel, state):
+        source_gate = source_gates.setdefault(source["id"], asyncio.Semaphore(2))
+        async with source_gate, gate, Fetcher() as fetcher:
+            await capture(fetcher, key, source, channel, state, settings())
+
+    try:
+        while True:
+            for key, task in list(active.items()):
+                if task.done():
+                    active.pop(key)
+                    if exc := task.exception():
+                        LOG.error("栏目调度失败 %s: %s", key, exc)
+            with connection() as db:
+                saved = {row["id"]: json.loads(row["data"]) for row in db.execute("SELECT * FROM channels")}
+            for key, source, channel in source_list():
+                state = saved.get(key, {})
+                if source.get("enabled", True) and key not in active and state.get("next_at", "") <= stamp():
+                    active[key] = asyncio.create_task(run(key, source, channel, state))
+            await asyncio.sleep(15)
+    finally:
+        for task in active.values():
+            task.cancel()
+        await asyncio.gather(*active.values(), return_exceptions=True)
+
+
+def enqueue_existing(db, channels):
+    for key, (source, channel) in channels.items():
+        if not key.endswith(":0") or source["id"] not in ("zj-cg", "zj-gg", "sh-cg", "sh-gg", "fj-gg"):
+            continue
+        rows = db.execute("""SELECT n.data FROM notices n JOIN projects p ON p.id=n.project_id
+            WHERE n.source=? AND p.subscribed=1 AND coalesce(json_extract(n.data,'$.parser_revision'),0) < ?
+            AND NOT EXISTS(SELECT 1 FROM detail_jobs j WHERE j.channel=? AND j.url=n.url)
+            ORDER BY n.first_seen DESC LIMIT 12""", (source["id"], PARSER_REVISION, key)).fetchall()
+        enqueue(db, key, [json.loads(row["data"]) for row in rows], stamp(), 2, silent=True)
+
+
+async def schedule_details():
+    active = {}
+    draining = set()
+    try:
+        while True:
+            channels = {key: (source, channel) for key, source, channel in source_list() if source.get("enabled", True)}
+            for key, (task, _) in list(active.items()):
+                if task.done():
+                    active.pop(key)
+                    if not task.cancelled() and (exc := task.exception()):
+                        LOG.error("详情任务异常 %s: %s", key[0], exc)
+            with connection() as db:
+                jobs = ready_details(db, channels, active, draining)
+            config = settings()
+            for key, job in jobs:
+                source, channel = channels[job["channel"]]
+                active[key] = asyncio.create_task(run_detail_job(job, source, channel, config)), job["priority"]
+            await asyncio.sleep(3)
+    finally:
+        tasks = [task for task, _ in active.values()]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def ready_details(db, channels, active, draining=None):
+    slots = 4 - len(active)
+    if not slots or not channels:
+        return []
+    background = 2 - sum(priority > 0 for _, priority in active.values())
+    placeholders = ",".join("?" for _ in channels)
+    jobs = db.execute(f"""SELECT * FROM detail_jobs WHERE next_try<=? AND channel IN ({placeholders})
+                          AND (? > 0 OR priority=0) ORDER BY priority,first_found,next_try,url,channel LIMIT 12""",
+                      (stamp(), *channels, background)).fetchall()
+    if draining is not None:
+        counts = dict(db.execute("""SELECT channel,count(*) FROM detail_jobs WHERE priority=1
+                    AND channel IN (?,?,?) GROUP BY channel""", SHANGHAI_HISTORY))
+        draining.intersection_update(key for key in channels if counts.get(key, 0) >= 60)
+        draining.update(key for key in channels if counts.get(key, 0) >= HISTORY_LIMIT)
+        if background and draining and not any(key[0] in draining and priority == 1
+                                               for key, (_, priority) in active.items()):
+            eligible = ",".join("?" for _ in draining)
+            preferred = db.execute(f"""SELECT * FROM detail_jobs WHERE priority=1 AND next_try<=?
+                    AND channel IN ({eligible}) ORDER BY first_found,next_try,url,channel LIMIT 5""",
+                                   (stamp(), *draining))
+            oldest = next((job for job in preferred if (job["channel"], job["url"]) not in active), None)
+            if oldest:
+                jobs = [job for job in jobs if job["priority"] == 0] + [oldest] + [
+                    job for job in jobs if job["priority"] > 0 and job != oldest]
+    selected = []
+    for job in jobs:
+        key = job["channel"], job["url"]
+        if key in active or (job["priority"] and not background):
+            continue
+        selected.append((key, job))
+        background -= bool(job["priority"])
+        if len(selected) == slots:
+            break
+    return selected
+
+
+async def run_detail_job(job, source, channel, config):
+    async with Fetcher() as fetcher:
+        await process_detail(fetcher, job, source, channel, config)
+
+
+async def schedule_backfill():
+    active = {}
+
+    async def run(job, channel):
+        async with Fetcher() as fetcher:
+            await backfill_step(fetcher, job, channel)
+
+    try:
+        while True:
+            for source_id, task in list(active.items()):
+                if task.done():
+                    active.pop(source_id)
+                    if not task.cancelled() and (exc := task.exception()):
+                        LOG.error("补采任务异常 %s: %s", source_id, exc)
+            channels = {key: (source, channel) for key, source, channel in source_list() if source.get("enabled", True)}
+            with connection() as db:
+                enqueue_existing(db, channels)
+                jobs = db.execute("""SELECT * FROM backfill_jobs WHERE next_try<=? AND
+                    (SELECT count(*) FROM detail_jobs d WHERE d.channel=backfill_jobs.channel AND d.priority=1)<?
+                    ORDER BY next_try,id""", (stamp(), HISTORY_LIMIT)).fetchall()
+            for job in jobs:
+                if len(active) >= 2:
+                    break
+                if job["channel"] not in channels:
+                    continue
+                source, channel = channels[job["channel"]]
+                if source["id"] not in active:
+                    active[source["id"]] = asyncio.create_task(run(job, channel))
+            await asyncio.sleep(12)
+    finally:
+        for task in active.values():
+            task.cancel()
+        await asyncio.gather(*active.values(), return_exceptions=True)
+
+
+async def loop(action, interval):
+    while True:
+        try:
+            await action()
+        except Exception:
+            LOG.exception("后台任务异常")
+        await asyncio.sleep(interval)
+
+
+async def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--once", action="store_true")
+    parser.add_argument("--service-log", action="store_true")
+    parser.add_argument("--port", type=int, default=8765)
+    args = parser.parse_args()
+    os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(ROOT / ".browser"))
+    initialize()
+    if args.service_log:
+        handler = RotatingFileHandler(ROOT / "data" / "service.log", maxBytes=2_000_000,
+                                      backupCount=3, encoding="utf-8")
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        logging.getLogger().addHandler(handler)
+    if args.once:
+        await poll(force=True)
+        return
+    import uvicorn
+    from webapp import app
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=args.port, log_config=None))
+    await server.serve()
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    asyncio.run(main())

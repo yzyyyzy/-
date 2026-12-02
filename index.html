@@ -1,0 +1,283 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>消防应急标讯</title>
+<style>
+:root{color-scheme:light;--ink:#162723;--muted:#536762;--line:#dce5df;--accent:#08694f;--paper:#f2f6f3}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.55 "Microsoft YaHei UI",system-ui,sans-serif}
+header{background:#12362c;color:#fff;padding:23px max(24px,calc((100% - 1250px)/2)) 0;white-space:nowrap}
+h1{margin:0 0 17px;font-size:25px}h2{font-size:19px;margin:0 0 16px}nav{display:flex;gap:8px;overflow:auto}
+nav button{background:transparent;color:#d5e8df;border:0;border-radius:6px 6px 0 0}nav button.active{background:var(--paper);color:var(--ink)}
+main{max-width:1300px;margin:22px auto;padding:0 24px}.panel{background:white;border:1px solid var(--line);border-radius:12px;padding:21px;margin-bottom:14px}
+.bar,.pager{display:flex;gap:10px;flex-wrap:wrap;align-items:center}.pager{justify-content:flex-end;margin-top:16px}
+.pager button[aria-current=page]{background:var(--accent);border-color:var(--accent);color:white}
+#page-jump[hidden]{display:none}
+.page-number{width:6em}.toast{position:fixed;bottom:24px;right:24px;z-index:1;background:#12362c;color:white;padding:10px 16px;border-radius:7px;box-shadow:0 3px 14px #16272326}
+input,button,select,textarea,.button{font:inherit;padding:8px 11px;border:1px solid #c6d5cc;border-radius:6px;background:#fff;color:inherit}
+button,.button{cursor:pointer;text-decoration:none;display:inline-block}button:hover,.button:hover{border-color:var(--accent);color:var(--accent)}
+.primary{background:var(--accent);color:white;border-color:var(--accent)}.primary:hover{background:#07563f;color:#fff}
+input[type=checkbox]{accent-color:var(--accent);margin-right:6px}input[type=search]{flex:1;min-width:190px}
+.overflow{overflow:auto}table{width:100%;border-collapse:collapse;text-align:left}th,td{padding:12px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-size:13px;color:var(--muted);white-space:nowrap}.nowrap{white-space:nowrap}.muted,small{color:var(--muted)}a{color:var(--accent)}
+nav a.button{color:#12362c;white-space:nowrap}nav a.button:hover,nav a.button:focus-visible{color:#08694f}
+td button.link{padding:0;border:0;text-align:left;color:var(--accent)}.badge{display:inline-block;border:1px solid var(--line);padding:1px 7px;border-radius:5px;white-space:nowrap}.bad{color:#a73522}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(225px,1fr));gap:14px}.grid label{display:grid;gap:4px}.grid .wide{grid-column:1/-1}
+textarea{resize:vertical;width:100%}fieldset{border:1px solid var(--line);border-radius:7px}dialog{max-width:min(840px,95vw);width:100%;border:1px solid var(--line);border-radius:12px;padding:22px;max-height:88vh}
+dialog::backdrop{background:#14332c88}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;background:var(--paper);padding:12px}summary{cursor:pointer}
+</style>
+</head>
+<body>
+<header><h1>消防应急标讯</h1><nav aria-label="后台导航">
+<button data-tab="notices" class="active">历史标讯</button><button data-tab="rule">订阅设置</button>
+<button data-tab="sources">采集状态</button><button data-tab="deliveries">推送记录</button><a class="button" href="/docs" target="_blank" rel="noopener">API 文档</a>
+</nav></header>
+<main>
+<p id="message" class="bad" role="alert" hidden></p>
+<section class="panel" id="notices">
+<form id="filters" class="bar">
+<input type="search" name="q" placeholder="搜索标题、采购人或采购内容" aria-label="搜索标讯">
+<select name="region" aria-label="地区"><option value="">所有地区</option><option>浙江</option><option>福建</option><option>上海</option><option>全国</option></select>
+<select name="kind" aria-label="类型"><option value="">所有类型</option><option>招标</option><option>竞争性磋商</option><option>询价</option><option>采购意向</option><option>更正</option><option>终止</option></select>
+<label><input name="subscribed" type="checkbox" checked>仅订阅命中</label>
+<button class="primary">查询</button><a class="button" id="export" href="/api/v1/export.xlsx">导出 Excel</a>
+</form>
+<div id="notice-table" class="overflow"></div>
+<div class="pager" role="navigation" aria-label="历史标讯分页">
+<span id="count" class="muted" role="status"></span>
+<button id="prev" type="button">上一页</button><span id="page-links" class="bar"></span><button id="next" type="button">下一页</button>
+<form id="page-jump" class="bar"><input class="page-number" name="page" type="number" min="1" step="1" required aria-label="跳转页码"><button>跳页</button></form>
+</div>
+</section>
+<section class="panel" id="rule" hidden>
+<h2>订阅规则</h2>
+<form id="rule-form">
+<div class="grid">
+<label>包含词（逗号或换行分隔）<textarea name="include" rows="3"></textarea></label>
+<label>排除词（逗号或换行分隔）<textarea name="exclude" rows="3"></textarea></label>
+<label>包含词匹配方式<select name="mode"><option value="any">命中任意词</option><option value="all">命中全部词</option></select></label>
+<label>采购内容必须包含<input name="content"><small class="muted">在已提取的采购内容中匹配。包含词填“消防”、采购内容填“水泵”时，两项须同时满足。</small></label>
+<label>采购单位<input name="buyer"><small class="muted">按已识别的采购单位名称查找。</small></label>
+<label>最低预算（元）<input name="minimum" type="number" min="0" step="0.01"></label>
+<label>最高预算（元）<input name="maximum" type="number" min="0" step="0.01"></label>
+</div>
+<p><label><input type="checkbox" name="unknown_budget">预算未知时也纳入结果</label>
+<label><input type="checkbox" name="nationwide">包含全国性项目</label></p>
+<p class="muted">金额条件按项目预算判断。预算未知的项目保留时，金额仍待核。</p>
+<fieldset><legend>采购单位匹配方式</legend>
+<div class="bar"><label><input type="radio" name="unknown_buyer" value="false" checked>严格匹配</label>
+<label><input type="radio" name="unknown_buyer" value="true">单位未知时保留待核</label></div>
+</fieldset>
+<fieldset><legend>订阅地区</legend><div id="regions" class="bar"></div></fieldset>
+<fieldset><legend>公告类型</legend><div id="kinds" class="bar"></div></fieldset>
+<p class="bar"><button id="save-rule" class="primary" disabled>保存规则</button><button id="preview" type="button" disabled>预览草稿规则</button></p>
+<p id="rule-error" class="bad" role="alert" hidden></p>
+<div id="rule-result" class="toast" role="status" hidden></div>
+</form>
+<div id="preview-result" aria-live="polite"></div>
+</section>
+<section class="panel" id="sources" hidden><div class="bar"><h2>采集状态</h2><button data-refresh="sources">刷新</button></div><div class="overflow" id="source-table"></div></section>
+<section class="panel" id="deliveries" hidden><div class="bar"><h2>推送记录</h2><button data-refresh="deliveries">刷新</button></div><p id="target-state" class="muted"></p><div class="overflow" id="delivery-table"></div></section>
+</main>
+<dialog id="detail"><form method="dialog" class="pager"><button>关闭</button></form><div id="detail-body"></div></dialog>
+<script>
+const $ = id => document.getElementById(id);
+const e = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
+const date = value => value ? e(value.slice(0,16).replace('T',' ')) : '待核';
+const publication = item => item.published_precision==='date' && item.published ? e(item.published.slice(0,10)) : date(item.published);
+const deadline = item => item.deadline ? date(item.deadline) : item.evidence?.deadline?.date ?
+  e(item.evidence.deadline.date)+'（时间待核）' : '待核';
+const budget = value => value == null ? '待确认' : Intl.NumberFormat('zh-CN').format(value);
+const safeURL = value => /^https?:\/\//i.test(value || '') ? e(value) : '#';
+const link = (url,label='查看原文') => '<a target="_blank" rel="noopener noreferrer" href="'+safeURL(url)+'">'+e(label)+'</a>';
+function projectBudget(item) {
+  if (item.budget != null) return budget(item.budget);
+  const packageProof=(item.package_budgets||[]).flatMap(p=>[p.amount_evidence,p.ceiling_evidence].filter(Boolean));
+  const limitProof=item.evidence?.ceiling;
+  const budgetProof=item.evidence?.budget;
+  const limited=item.ceiling!=null || item.package_budgets?.some(p=>p.amount!=null || p.ceiling!=null);
+  const reason=budgetProof?.status || (limited ? '仅有分包金额或最高限价' : '未提取到项目预算');
+  const proofs=budgetProof ? [budgetProof] : limited ? [...(limitProof ? [limitProof] : []),...packageProof] : [];
+  const evidence=proofs.length ? '<details><summary>查看金额原文</summary>'+proofs.map(p=>
+    '<small>'+link(p.url,p.origin)+' · '+e(p.raw)+'</small><br>').join('')+'</details>' : '';
+  return '预算金额未核验<br><small>'+e(reason)+'</small>'+evidence;
+}
+const table = (headers,rows,empty) => rows.length ? '<table><thead><tr>'+headers.map(x=>'<th>'+e(x)+'</th>').join('')+'</tr></thead><tbody>'+rows.map(row=>'<tr>'+row.map(x=>'<td>'+x+'</td>').join('')+'</tr>').join('')+'</tbody></table>' : '<p class="muted">'+e(empty)+'</p>';
+const pageSize=50;
+let current='notices', page=1, total=0, filters=new URLSearchParams({subscribed:'true'});
+let noticeRequest=0, previewRequest=0, ruleLoaded=false, saveTimer;
+async function api(path, options) {
+  const response = await fetch('/api/v1/'+path, options);
+  const data = await response.json();
+  if (!response.ok) throw Error(Array.isArray(data.detail) ? data.detail.map(x=>x.msg).join('，') : data.detail || '请求失败');
+  return data;
+}
+async function run(action) {
+  $('message').hidden=true;
+  try { await action(); } catch(error) { $('message').textContent=error.message; $('message').hidden=false; }
+}
+async function loadNotices() {
+  const request=++noticeRequest;
+  const params=filters.toString();
+  let requested=page, data;
+  while (true) {
+    data=await api('notices?'+params+'&offset='+((requested-1)*pageSize)+'&limit='+pageSize);
+    if (request!==noticeRequest) return;
+    const lastPage=Math.max(1,Math.ceil(data.total/pageSize));
+    if (requested<=lastPage) break;
+    requested=lastPage;
+  }
+  page=requested;
+  total=data.total;
+  $('notice-table').innerHTML=table(['项目','地区','预算（元）','递交截止','发布时间'],data.items.map(x=>[
+    '<button class="link" data-id="'+x.id+'">'+e(x.title)+'</button><br><small>'+e(x.buyer||'采购单位待核')+'</small>',
+    '<span class="badge">'+e(x.region||'待核')+'</span><br><small>'+e(x.status||x.kind)+'</small>',
+    projectBudget(x),deadline(x),publication(x)
+  ]),'当前筛选没有标讯。可取消“仅订阅命中”，或查看采集状态。');
+  const lastPage=Math.ceil(total/pageSize), offset=(page-1)*pageSize;
+  $('count').textContent=total ? '第 '+(offset+1)+'–'+Math.min(offset+pageSize,total)+' 条，共 '+total+' 条' : '共 0 条';
+  $('prev').disabled=page<=1; $('next').disabled=page>=lastPage;
+  $('page-jump').hidden=lastPage<=1;
+  $('page-jump').elements.page.max=lastPage;
+  $('page-jump').elements.page.value=total ? page : '';
+  const shown=[...new Set([1,page-1,page,page+1,lastPage])].filter(n=>n>=1&&n<=lastPage).sort((a,b)=>a-b);
+  $('page-links').innerHTML=shown.map((n,i)=>{
+    const ellipsis=i&&n-shown[i-1]>1 ? '<span aria-hidden="true">…</span>' : '';
+    return ellipsis+'<button type="button" data-page="'+n+'" aria-label="第 '+n+' 页"'+
+      (n===page ? ' aria-current="page"' : '')+'>'+n+'</button>';
+  }).join('');
+  $('export').href='/api/v1/export.xlsx?'+params;
+}
+function goToPage(number) {
+  if (!Number.isInteger(number)||number<1||number>Math.ceil(total/pageSize)||number===page) return;
+  page=number;
+  run(loadNotices);
+}
+async function loadRule(){
+  if (ruleLoaded) return;
+  const data=await api('rule'), form=$('rule-form');
+  for (const [key,value] of Object.entries(data.rule)){
+    if (['kinds','regions'].includes(key)) continue;
+    if (key==='unknown_buyer') form.elements[key].value=String(value);
+    else if (typeof value==='boolean') form.elements[key].checked=value;
+    else form.elements[key].value=Array.isArray(value) ? value.join('\n') : value??'';
+  }
+  for (const key of ['kinds','regions']){
+    $(key).innerHTML=data[key].map(v=>'<label><input type="checkbox" name="'+key+'" value="'+e(v)+'" '+(data.rule[key].includes(v)?'checked':'')+'>'+e(v)+'</label>').join('');
+  }
+  ruleLoaded=true;
+  $('save-rule').disabled=false;
+  $('preview').disabled=false;
+}
+function readRule(){
+  const form=$('rule-form'), raw=new FormData(form), data={};
+  for(const key of ['mode','content','buyer'])data[key]=raw.get(key).trim();
+  for(const key of ['include','exclude'])data[key]=raw.get(key).split(/[,，\n]+/).map(x=>x.trim()).filter(Boolean);
+  for(const key of ['regions','kinds'])data[key]=raw.getAll(key);
+  for(const key of ['minimum','maximum'])data[key]=raw.get(key)===''?null:Number(raw.get(key));
+  for(const key of ['unknown_budget','nationwide'])data[key]=form.elements[key].checked;
+  data.unknown_buyer=raw.get('unknown_buyer')==='true';
+  return data;
+}
+const jsonBody=(method,value)=>({method,headers:{'Content-Type':'application/json'},body:JSON.stringify(value)});
+async function loadSources(){
+  const data=await api('sources');
+  $('source-table').innerHTML=table(['来源 / 栏目','采集状态','最近读取列表','连续扫描至','详情最近入库','待补与失败'],data.map(x=>[
+    e(x.source)+'<br>'+link(x.url,x.name),
+    '<span class="badge '+(['不可用','部分可用','覆盖缺口'].includes(x.status)?'bad':'')+'">'+e(x.enabled?x.status||'待采集':'暂未启用')+'</span>',
+    x.last_list ? date(x.last_list) : '—',x.coverage_through ? date(x.coverage_through) : '—',
+    x.last_ingest ? date(x.last_ingest) : '—',
+    e([x.error,x.pending_details?'待处理详情 '+x.pending_details+' 条':'',x.detail_failures?'重试 '+x.detail_failures+' 条':'',
+      x.backfill_blocked?'历史详情积压 '+x.pending_history+' 条，暂停扫历史列表':'',
+      x.backfill?.retrying?'翻页或补采失败待重试 '+x.backfill.retrying+' 个范围':'',
+      x.oldest_live_detail?'新公告最长已等 '+Math.max(0,Math.floor((Date.now()-Date.parse(x.oldest_live_detail))/60000))+' 分钟':'',
+      x.target_status==='暂无目标地区公告'&&x.status!==x.target_status?'最近完整范围暂无目标地区公告':'',
+      x.backfill?'待补 '+x.backfill.oldest.slice(0,10)+' 至 '+x.backfill.newest.slice(0,10):'',x.backfill?.error].filter(Boolean).join(' · '))
+  ]),'尚未配置数据源');
+}
+async function loadDeliveries(){
+  const data=await api('deliveries');
+  $('target-state').textContent=[data.feishu_status,data.destinations.includes('Webhook')?'已启用通用 Webhook':''].filter(Boolean).join(' · ');
+  $('delivery-table').innerHTML=table(['时间','类型','项目','渠道','处理结果'],data.items.map(x=>[
+    date(x.time),e(x.kind),e(x.title),e(x.channel||'API'),e(x.error||(x.sent?'已送达':x.channel?'待投递':'已入库'))
+  ]),'暂无推送事件');
+}
+async function showDetail(id){
+  const data=await api('notices/'+id), x=data.project;
+  const proof = (field, explicit) => {
+    const item=explicit||x.evidence?.[field];
+    return item ? '<br><small>'+e(item.status)+' · '+link(item.url,item.origin)+' · '+e(item.raw)+'</small>' : '';
+  };
+  const price = value => value == null ? '待核' : budget(value)+' 元';
+  const packages=(x.package_budgets||[]).map(item=>['第 '+e(item.package)+' 包',price(item.amount)+proof('amount',item.amount_evidence),
+    price(item.ceiling)+proof('ceiling',item.ceiling_evidence)]);
+  $('detail-body').innerHTML='<h2>'+e(x.title)+'</h2><p>'+(x.link_review?e(x.link_review):link(x.url))+' · '+e(x.region||'地区待核')+' · '+e(x.status||x.kind)+'</p>'+
+    '<p>采购人 '+e(x.buyer||'待核')+'<br>采购编号 '+e(x.number||'待核')+'<br>包号 '+e(x.package||'未披露')+'</p>'+
+    '<div>项目预算 '+(x.budget==null ? projectBudget(x) : price(x.budget)+proof('budget'))+'</div>'+
+    '<p>最高限价 '+price(x.ceiling)+proof('ceiling')+'</p>'+
+    (packages.length?table(['分包','预算','最高限价'],packages,''):'')+
+    '<p>递交截止 '+deadline(x)+proof('deadline')+'<br>报名截止 '+date(x.registration_deadline)+proof('registration_deadline')+
+    '<br>文件获取截止 '+date(x.document_deadline)+proof('document_deadline')+'<br>开标时间 '+date(x.opening_at)+proof('opening_at')+
+    (x.expected?'<br>预计采购 '+e(x.expected):'')+'</p>'+
+    '<p class="muted">官网发布 '+publication(x)+(x.list_first_seen?' · 首次发现 '+date(x.list_first_seen):'')+
+    (x.ingested_at?' · 详情入库 '+date(x.ingested_at):'')+'</p>'+
+    '<h3>采购内容</h3><pre>'+e(x.content||'待核')+'</pre>'+
+    (x.correction?'<h3>更正事项</h3><pre>'+e(x.correction)+'</pre>':'')+
+    '<h3>公告来源与附件</h3><ul>'+data.sources.map(s=>'<li>'+link(s.url,s.source)+'</li>').join('')+
+    (x.attachments||[]).map(url=>'<li>'+link(url,'PDF 附件')+'</li>').join('')+'</ul>'+
+    '<h3>历史版本</h3>'+data.versions.map(v=>'<details><summary>'+date(v.observed)+' · '+e(v.kind)+' · '+e(v.title)+'</summary><p>'+(v.url?link(v.url):'原文待核')+' · 预算 '+budget(v.budget)+' · 截止 '+deadline(v)+'</p><pre>'+e(v.correction||v.content||'待核')+'</pre></details>').join('');
+  $('detail').showModal();
+}
+const loaders={notices:loadNotices,rule:loadRule,sources:loadSources,deliveries:loadDeliveries};
+document.querySelector('nav').addEventListener('click',event=>{
+  if (!event.target.dataset.tab)return;
+  current=event.target.dataset.tab;
+  for(const button of document.querySelectorAll('[data-tab]'))button.classList.toggle('active',button.dataset.tab===current);
+  for(const id of Object.keys(loaders))$(id).hidden=id!==current;
+  run(loaders[current]);
+});
+$('filters').onsubmit=event=>{event.preventDefault();filters=new URLSearchParams(new FormData(event.target));filters.set('subscribed',event.target.elements.subscribed.checked);page=1;run(loadNotices);};
+$('notice-table').onclick=event=>{if(event.target.dataset.id)run(()=>showDetail(event.target.dataset.id));};
+$('prev').onclick=()=>goToPage(page-1);
+$('next').onclick=()=>goToPage(page+1);
+$('page-links').onclick=event=>goToPage(Number(event.target.dataset.page));
+$('page-jump').onsubmit=event=>{event.preventDefault();goToPage(event.target.elements.page.valueAsNumber);};
+function clearPreview() {
+  previewRequest++;
+  $('preview-result').replaceChildren();
+}
+$('rule-form').addEventListener('input',clearPreview);
+$('rule-form').onsubmit=async event=>{
+  event.preventDefault();
+  $('save-rule').disabled=true;
+  clearTimeout(saveTimer);
+  $('rule-result').hidden=true;
+  try {
+    await api('rule',jsonBody('PUT',readRule()));
+    $('rule-error').hidden=true;
+    clearPreview();
+    $('rule-result').textContent='规则已保存。';
+    $('rule-result').hidden=false;
+    saveTimer=setTimeout(()=>$('rule-result').hidden=true,3000);
+  } catch(error) {
+    $('rule-error').textContent=error.message;
+    $('rule-error').hidden=false;
+  } finally {
+    $('save-rule').disabled=false;
+  }
+};
+$('preview').onclick=()=>run(async()=>{
+  const request=++previewRequest;
+  const result=await api('rule/preview',jsonBody('POST',readRule()));
+  if (request!==previewRequest) return;
+  $('preview-result').innerHTML='<p>已保存命中 '+e(result.saved_total)+' 条 · 草稿命中 '+e(result.total)+
+    ' 条 · 新增 '+e(result.added_total)+' 条 · 移除 '+e(result.removed_total)+
+    ' 条</p><p>展示最新 '+result.items.length+' 条，共 '+e(result.total)+' 条</p>'+
+    (result.items.length ? '<ul>'+result.items.map(x=>'<li>'+(x.link_review?e(x.title)+'（原文待核）':link(x.url,x.title))+'</li>').join('')+'</ul>' : '');
+});
+document.querySelectorAll('[data-refresh]').forEach(button=>button.onclick=()=>run(loaders[button.dataset.refresh]));
+run(loadNotices);
+</script>
+</body>
+</html>
