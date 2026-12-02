@@ -77,7 +77,18 @@ dialog::backdrop{background:#14332c88}pre{white-space:pre-wrap;overflow-wrap:any
 </form>
 <div id="preview-result" aria-live="polite"></div>
 </section>
-<section class="panel" id="sources" hidden><div class="bar"><h2>采集状态</h2><button data-refresh="sources">刷新</button></div><div class="overflow" id="source-table"></div></section>
+<section class="panel" id="sources" hidden>
+  <div class="bar"><h2>采集状态</h2><button data-refresh="sources">刷新</button></div>
+  <h3>列表覆盖明细</h3>
+  <form class="bar" id="coverage-form">
+    <label>栏目 <select id="coverage-channel" required></select></label>
+    <label>北京时间日期 <input type="date" id="coverage-date" required></label>
+    <button id="coverage-query" disabled>查询覆盖</button>
+  </form>
+  <p class="muted">时间区间包含起点、排除终点。完成证据对应列表观察时点。分页复核只记录实际读取的页。旧轮次可能缺少失效记录或正文、附件对账证据。</p>
+  <div class="overflow" id="coverage-result" aria-live="polite"></div>
+  <div class="overflow" id="source-table"></div>
+</section>
 <section class="panel" id="deliveries" hidden><div class="bar"><h2>推送记录</h2><button data-refresh="deliveries">刷新</button></div><p id="target-state" class="muted"></p><div class="overflow" id="delivery-table"></div></section>
 </main>
 <dialog id="detail"><form method="dialog" class="pager"><button>关闭</button></form><div id="detail-body"></div></dialog>
@@ -181,9 +192,105 @@ function readRule(){
   return data;
 }
 const jsonBody=(method,value)=>({method,headers:{'Content-Type':'application/json'},body:JSON.stringify(value)});
+const beijingDay=()=>new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'}).format();
+const coverageTime=value=>value?e(value.replace('T',' ').replace('+08:00','')):'—';
+const coverageRange=value=>value?coverageTime(value.start)+' 至 '+coverageTime(value.end):'—';
+const coverageProof=value=>e(value.reason==='empty'?'有效空列表':'末页（第 '+value.confirmed_page+' 页）')+
+  ' · 观察至 '+coverageTime(value.observed_through)+' · 完成于 '+coverageTime(value.completed_at);
+let coverageRequest=0, sourceOptions=[];
+const proofLabels={scanning:'扫描中',complete:'完成',invalidated:'已失效',advanced:'已推进',checked:'已核对',changed:'分页变化',failed:'失败'};
+const bodyLabels={ingested:'已入库',pending:'待处理',retrying:'重试中',failed:'最终失败',unknown:'未知'};
+const attachmentLabels={not_needed:'无需补查',pending:'待处理',retrying:'重试中',success:'成功',partial:'部分成功',failed:'最终失败',unknown:'未知'};
+const countLabels=(values,labels)=>Object.entries(labels).map(([key,label])=>label+' '+e(values[key])).join(' · ');
+
+function reconciliationView(data){
+  if(!data.evidence_supported)return '';
+  const x=data.reconciliation;
+  if(!x)return '<p>正文及附件对账未知。</p>';
+  return '<p>应处理来源公告 '+e(x.expected)+' 条'+
+    '<br>来源报告总条数 '+x.reported.map(r=>'轮次 '+e(r.generation)+' · '+e(r.reported_total)+' 条').join(' / ')+
+    '<br>正文 '+countLabels(x.body,bodyLabels)+
+    '<br>已入库正文的附件 '+countLabels(x.attachments,attachmentLabels)+
+    '<br>对账证据记录于 '+x.reported.map(r=>coverageTime(r.membership_at)).join(' / ')+'</p>'+
+    (x.items.length?'<details><summary>来源公告对账</summary>'+reconciliationRows(x)+'</details>':'');
+}
+
+function reconciliationRows(data){
+  return table(['来源公告','发布时间','正文','附件'],data.items.map(x=>[
+    link(x.url,x.article_id),coverageTime(x.published),e(bodyLabels[x.body]),e(attachmentLabels[x.attachment]||'—')
+  ]),'')+
+    (data.next_article?'<button type="button" data-after-article="'+e(data.next_article)+'">更多来源公告</button>':'');
+}
+
+function auditRows(data){
+  return table(['轮次','时间','确认页、核对范围与结果'],[
+    ...data.rounds.map(x=>[e(x.generation),coverageTime(x.started_at)+' 至 '+coverageTime(x.ended_at),
+      e(proofLabels[x.result]||x.result)+' · 已确认 '+e(x.confirmed_page)+' 页 · 来源报告 '+e(x.reported_total)+' 条']),
+    ...data.attempts.map(x=>[e(x.generation),coverageTime(x.started_at)+' 至 '+coverageTime(x.ended_at),
+      e(proofLabels[x.result]||x.result)+' · '+x.checks.map(y=>'第 '+e(y.page)+' 页'+(y.result==='failed'?'（读取失败）':'')).join('、')+
+      (x.error?'<br>'+e(x.error):'')])
+  ],'暂无轮次审计记录。')+
+    (data.next_round?'<button type="button" data-before-round="'+e(data.next_round)+'">更早轮次</button>':'')+
+    (data.next_attempt?'<button type="button" data-before-attempt="'+e(data.next_attempt)+'">更早核对记录</button>':'');
+}
+
+function clearCoverage(){
+  coverageRequest++;
+  $('coverage-result').replaceChildren();
+}
+
+async function loadCoverage(){
+  const request=++coverageRequest, channel=$('coverage-channel').value;
+  const params=new URLSearchParams({date:$('coverage-date').value});
+  const result=$('coverage-result');
+  result.textContent='正在查询列表覆盖…';
+  try{
+    const data=await api('sources/'+encodeURIComponent(channel)+'/coverage?'+params);
+    if(request!==coverageRequest)return;
+    const source=sourceOptions.find(item=>item.id===channel);
+    const status=data.enabled?(source?.verification?.active?source.verification.state:data.status||'待采集'):(source?.disabled_reason||'已停用');
+    const intervals=[
+      ...data.confirmed.map(x=>[x.start,coverageTime(x.start),coverageTime(x.end),'<span class="badge">已确认列表覆盖</span>',
+        '<details><summary>查看 '+x.evidence.length+' 条完成证据</summary>'+x.evidence.map(coverageProof).join('<br>')+'</details>']),
+      ...data.unconfirmed.map(x=>[x.start,coverageTime(x.start),coverageTime(x.end),'<span class="badge bad">查询范围内未确认</span>','—'])
+    ].sort((a,b)=>a[0].localeCompare(b[0])).map(x=>x.slice(1));
+    result.innerHTML='<p>栏目状态 '+e(status)+(data.error?' · '+e(data.error):'')+
+      '<br>查询区间 '+coverageRange(data.target)+' · 计算时点 '+coverageTime(data.calculated_at)+
+      '<br>连续覆盖起点 '+coverageTime(data.target.start)+' · 连续覆盖上界 '+coverageTime(data.continuous_through)+
+      '<br>最早未确认区间 '+coverageRange(data.earliest_unconfirmed)+
+      '<br>最近读取列表 '+coverageTime(data.last_list)+' · 最近补采读取 '+coverageTime(data.last_backfill_list)+
+      '<br>最近历史完成区间 '+coverageRange(data.latest_completion)+(data.latest_completion?' · '+coverageProof(data.latest_completion):'')+
+      '<br>最近有效完成区间 '+coverageRange(data.latest_effective_completion)+'</p>'+
+      table(['起点','排他终点','覆盖状态','完成依据'],intervals,data.evidence_supported?'查询区间为空。':'覆盖待核')+
+      (data.review_pending.length?'<p><span class="badge bad">待复核</span> '+data.review_pending.map(coverageRange).join('；')+'</p>':'')+
+      reconciliationView(data)+
+      (data.invalidations.length?'<details><summary>历史失效证据</summary>'+
+        table(['旧轮次','发现时间','复核依据与后继轮次'],data.invalidations.map(x=>[
+          e(x.generation),coverageTime(x.detected_at),e(x.reason)+' · 后继轮次 '+e(x.replacement_generation??'待开始')+
+            x.evidence.map(p=>'<br>'+coverageRange(p)+' · '+coverageProof(p)).join('')
+        ]),'')+'</details>':'')+
+      (data.evidence_supported?'<details><summary>扫描轮次与实际核对页</summary><div id="coverage-audit">'+auditRows(data)+'</div></details>':'')+
+      '<h4>查询范围内已有待补任务</h4>'+
+      table(['任务','与查询区间重叠','任务状态'],data.pending_jobs.map(x=>[
+        '#'+e(x.id)+(x.silent?' · 静默':'')+(x.coverage_repair?' · 复核':''),
+        coverageRange(x.overlap),[x.error?e(x.error):'待补',x.next_try?'下次可尝试 '+coverageTime(x.next_try):''].filter(Boolean).join('<br>')
+      ]),'查询范围内暂无待补任务。');
+  }catch(error){
+    if(request===coverageRequest)result.textContent=error.message;
+  }
+}
+
 async function loadSources(){
   const data=await api('sources');
-  $('source-table').innerHTML=table(['来源 / 栏目','采集状态','最近读取列表','连续扫描至','详情最近入库','待补与失败'],data.map(x=>[
+  sourceOptions=data;
+  const select=$('coverage-channel'), selected=select.value;
+  select.replaceChildren(...data.map(x=>new Option(x.source+' / '+x.name,x.id)));
+  if(data.some(x=>x.id===selected))select.value=selected;
+  else if(selected)clearCoverage();
+  $('coverage-query').disabled=!data.length;
+  $('coverage-date').max=beijingDay();
+  if(!$('coverage-date').value)$('coverage-date').value=$('coverage-date').max;
+  $('source-table').innerHTML=table(['来源 / 栏目','采集状态','最近读取列表','采集检查点','详情最近入库','待补与失败'],data.map(x=>[
     e(x.source)+'<br>'+link(x.url,x.name),
     '<span class="badge '+(x.verification?.active||['不可用','部分可用','覆盖缺口'].includes(x.status)?'bad':'')+'">'+
       e(x.enabled?(x.verification?.active?x.verification.state:x.status||'待采集'):(x.disabled_reason||'暂未启用'))+'</span>'+
@@ -206,7 +313,7 @@ async function loadSources(){
       x.backfill?.retrying?'翻页或补采失败待重试 '+x.backfill.retrying+' 个范围':'',
       x.oldest_live_detail?'新公告最长已等 '+Math.max(0,Math.floor((Date.now()-Date.parse(x.oldest_live_detail))/60000))+' 分钟':'',
       x.target_status==='暂无目标地区公告'&&x.status!==x.target_status?'最近完整范围暂无目标地区公告':'',
-      x.oldest_uncovered?'最早未覆盖 '+date(x.oldest_uncovered.lower_bound)+' 至 '+date(x.oldest_uncovered.upper_bound):
+      x.oldest_uncovered?'最早待补检查点 '+date(x.oldest_uncovered.lower_bound)+' 至 '+date(x.oldest_uncovered.upper_bound):
         !('oldest_uncovered' in x)&&x.backfill?'待补 '+x.backfill.oldest.slice(0,10)+' 至 '+x.backfill.newest.slice(0,10):'',
       x.last_backfill_progress?'最近补采确认 '+x.last_backfill_progress.date+' 第 '+x.last_backfill_progress.page+' 页 · '+date(x.last_backfill_progress.time):'',
       x.latest_list_coverage?'最近确认 '+date(x.latest_list_coverage.lower_bound)+' 至 '+date(x.latest_list_coverage.upper_bound)+
@@ -295,6 +402,32 @@ $('preview').onclick=()=>run(async()=>{
     (result.items.length ? '<ul>'+result.items.map(x=>'<li>'+(x.link_review?e(x.title)+'（原文待核）':link(x.url,x.title))+'</li>').join('')+'</ul>' : '');
 });
 document.querySelectorAll('[data-refresh]').forEach(button=>button.onclick=()=>run(loaders[button.dataset.refresh]));
+$('coverage-form').onchange=clearCoverage;
+$('coverage-form').onsubmit=event=>{event.preventDefault();loadCoverage();};
+$('coverage-result').onclick=async event=>{
+  const button=event.target.closest('[data-before-round],[data-before-attempt],[data-after-article]');
+  if(!button||button.disabled)return;
+  const request=coverageRequest;
+  const params=new URLSearchParams({date:$('coverage-date').value});
+  const round=button.dataset.beforeRound;
+  const article=button.dataset.afterArticle;
+  params.set(article?'after_article':round?'before_round':'before_attempt',article||round||button.dataset.beforeAttempt);
+  button.disabled=true;
+  try{
+    const data=await api('sources/'+encodeURIComponent($('coverage-channel').value)+'/coverage?'+params);
+    if(request!==coverageRequest)return;
+    if(article){
+      if(data.reconciliation)button.insertAdjacentHTML('beforebegin',reconciliationRows(data.reconciliation));
+    }else{
+      if(round){data.attempts=[];data.next_attempt=null;}
+      else{data.rounds=[];data.next_round=null;}
+      button.insertAdjacentHTML('beforebegin',auditRows(data));
+    }
+    button.remove();
+  }catch(error){
+    if(request===coverageRequest){button.disabled=false;run(()=>Promise.reject(error));}
+  }
+};
 $('source-table').onclick=event=>{
   const button=event.target.closest('[data-open-verification]');
   if(!button||button.disabled)return;

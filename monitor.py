@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+import coverage_audit as audit
 import dated_scan
 import fujian_session
 from collector import check_collection, Fetcher, check_attachments, detail_body, needs_attachment_check, read_sources, scan_list, shanghai_notice_path
@@ -460,10 +461,11 @@ async def backfill_dated(fetcher, job, channel):
     with connection() as db:
         current = db.execute("""SELECT * FROM backfill_jobs
             WHERE id=? AND channel=? AND lower_bound=? AND upper_bound=?""", identity).fetchone()
-        if current is None:
+        query_hash = dated_scan.fingerprint(channel)
+        if current is None or not dated_scan.applicable_job(current, query_hash):
             return
         gap = dated_scan.first_uncovered(current, dated_scan.job_progress(
-            db, job["id"], dated_scan.fingerprint(channel)))
+            db, job["id"], query_hash))
     if not gap:
         return
     _, error, retry = await advance_dated(fetcher, key, channel, gap[0].date(), through=gap[1])
@@ -571,6 +573,7 @@ async def process_detail(fetcher, job, source, channel, config):
             return
         item = await detail_body(fetcher, row, source, channel)
         check_collection(fetcher)
+        attachment_needed = needs_attachment_check(item)
         item.update(fetched_at=stamp(), parser_revision=PARSER_REVISION, list_first_seen=job["first_found"])
         with connection() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -599,13 +602,28 @@ async def process_detail(fetcher, job, source, channel, config):
                 db.execute("DELETE FROM fujian_link_reviews WHERE url=? AND correct_url IS NULL", (item["url"],))
             silent = upgraded or row.get("silent", False) or initial_history or bool(existing_bad)
             ingest(db, item, source["id"], silent, tuple(targets(config)))
+            attachment_pending = needs_attachment_check(item) and not item.get("attachment_checked_at")
+            if dated_scan.enabled(key, channel):
+                attachment_state = "not_needed" if not attachment_needed else "unknown"
+                evidence = []
+                if attachment_pending and not replaced:
+                    attachment_state = "pending"
+                elif attachment_needed and old and item.get("attachment_checked_at"):
+                    previous = db.execute("""SELECT * FROM dated_notice_processing
+                        WHERE channel=? AND url=? AND published=?""", (key, row["url"], row.get("published"))).fetchone()
+                    if (previous and previous["fetched_at"] == old_item.get("fetched_at") and
+                            previous["attachment_manifest"] == audit.attachment_manifest(item) and
+                            previous["attachment_state"] in ("success", "partial", "failed")):
+                        attachment_state = previous["attachment_state"]
+                        evidence = json.loads(previous["attachment_evidence"])
+                audit.processing(db, key, row, item, attachment_state, evidence)
             if existing_bad:
                 review_fujian_link(db, job["url"], item["url"])
                 return
             if replaced:
                 db.execute("DELETE FROM detail_jobs WHERE channel=? AND url=?", (key, job["url"]))
                 return
-            if needs_attachment_check(item) and not item.get("attachment_checked_at"):
+            if attachment_pending:
                 check = dict(attachment_check=True, fetched_at=item["fetched_at"], published=item["published"],
                              silent=silent or (job["priority"] == 2 and bool(old)))
                 db.execute("""UPDATE detail_jobs SET data=?,priority=2,attempts=0,error=NULL,next_try=?
@@ -647,7 +665,8 @@ async def process_attachments(fetcher, job, row, config):
         if not snapshot or any(item.get(key) != row[key] for key in ("fetched_at", "published")):
             db.execute("DELETE FROM detail_jobs WHERE channel=? AND url=? AND data=?", params)
             return
-    failures = await check_attachments(fetcher, item)
+    evidence = []
+    failures = await check_attachments(fetcher, item, evidence=evidence)
     check_collection(fetcher)
     retry = bool(failures and needs_attachment_check(item) and job["attempts"] < 3)
     with connection() as db:
@@ -660,6 +679,18 @@ async def process_attachments(fetcher, job, row, config):
             if not retry:
                 item["attachment_checked_at"] = stamp()
             ingest(db, item, snapshot["source"], row["silent"], tuple(targets(config)), enrichment=True)
+            tracked = db.execute("""SELECT * FROM dated_notice_processing
+                WHERE channel=? AND url=? AND fetched_at=? AND attachment_manifest=?""",
+                                 (*params[:2], row["fetched_at"], audit.attachment_manifest(item))).fetchall()
+            for outcome in tracked:
+                merged = {entry["url"]: entry for entry in json.loads(outcome["attachment_evidence"])}
+                for entry in evidence:
+                    if merged.get(entry["url"], {}).get("result") != "readable":
+                        merged[entry["url"]] = entry
+                db.execute("""UPDATE dated_notice_processing SET attachment_state=?,attachment_evidence=?,updated_at=?
+                    WHERE channel=? AND url=? AND published=?""", (
+                    audit.attachment_outcome(list(merged.values()), retry), encode(list(merged.values())), stamp(),
+                    *params[:2], outcome["published"]))
         if retry and current and current["data"] == snapshot["data"]:
             delay = 60 * 2 ** job["attempts"]
             db.execute("""UPDATE detail_jobs SET attempts=attempts+1,next_try=?,error=?
@@ -1007,7 +1038,10 @@ async def run_detail_job(job, source, channel, config):
 
 def choose_backfill(jobs, channels, active, live_channels, ordinary_turns, history_turns):
     available = [job for job in jobs if job["channel"] in channels and
-                 channels[job["channel"]][0]["id"] not in active]
+                 channels[job["channel"]][0]["id"] not in active and
+                 (not json.loads(job["cursor"]).get("coverage_repair") or
+                  (dated_scan.enabled(job["channel"], channels[job["channel"]][1]) and
+                   dated_scan.applicable_job(job, dated_scan.fingerprint(channels[job["channel"]][1]))))]
     if not available:
         return None, False
     history = {}

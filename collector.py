@@ -1039,7 +1039,7 @@ def needs_attachment_check(item):
         not item.get("deadline") or item.get("budget") is None or not item.get("buyer")))
 
 
-async def check_attachments(fetcher, item):
+async def check_attachments(fetcher, item, *, evidence=None):
     failures = []
     if needs_attachment_check(item):
         candidates = sorted(item["attachments"], key=lambda url: not bool(re.search("招标|采购|磋商|询价|更正", unquote(url))))
@@ -1049,11 +1049,20 @@ async def check_attachments(fetcher, item):
             except CollectionPaused:
                 raise
             except (httpx.TransportError, httpx.HTTPStatusError) as exc:
-                if isinstance(exc, httpx.TransportError) or exc.response.status_code in (408, 429) or exc.response.status_code >= 500:
+                retryable = (isinstance(exc, httpx.TransportError) or
+                             exc.response.status_code in (408, 429) or exc.response.status_code >= 500)
+                if retryable:
                     failures.append(exc)
+                if evidence is not None:
+                    evidence.append(dict(url=url, result="retryable_error" if retryable else "error",
+                                         error=str(exc)[:220]))
                 continue
-            except Exception:
+            except Exception as exc:
+                if evidence is not None:
+                    evidence.append(dict(url=url, result="error", error=str(exc)[:220]))
                 continue
+            if evidence is not None:
+                evidence.append(dict(url=url, result="readable" if text.strip() else "unreadable"))
             merge_attachment(item, parse_fields(text, url, origin="PDF 附件", kind=item["kind"]))
             if not item.get("buyer"):
                 item["buyer"] = buyer_from(text)

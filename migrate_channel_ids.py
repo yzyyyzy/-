@@ -48,11 +48,18 @@ def preflight(db):
 
 
 def initialize_runtime():
+    import coverage_audit as audit
+
     sources = read_sources()
     if storage.DB.is_file():
         with closing(sqlite3.connect(storage.DB.resolve().as_uri() + "?mode=ro", uri=True)) as db:
             preflight(db)
+            if not audit.has_version(db):
+                raise ValueError("请先离线执行 migrate_coverage_audit.py")
     storage.initialize()
+    with storage.connection() as db:
+        if not audit.has_version(db):
+            audit.record_version(db)
     return sources
 
 

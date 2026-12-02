@@ -2,6 +2,7 @@ import asyncio
 import io
 import json
 from contextlib import asynccontextmanager
+from datetime import date
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -11,11 +12,12 @@ from playwright.async_api import Error as PlaywrightError
 from pydantic import BaseModel, Field, model_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+import dated_scan
 from fujian_session import FujianSession, SOURCE, VerificationChanged
 from migrate_channel_ids import initialize_runtime
-from source_validator import CollectionPaused, ConfigurationError
+from source_validator import CollectionPaused, ConfigurationError, effective_enabled
 from monitor import fujian_channels, feishu_setup_status, loop, schedule, schedule_backfill, schedule_details, send_due, send_verification_notifications, settings, source_list, states, targets
-from storage import KINDS, REGIONS, ROOT, connection, encode, matches, rule, stamp
+from storage import KINDS, REGIONS, ROOT, connection, encode, matches, now, rule, stamp
 
 
 @asynccontextmanager
@@ -156,6 +158,31 @@ def sources():
         return states()
     except ConfigurationError as exc:
         raise HTTPException(503, str(exc)) from exc
+
+
+@app.get("/api/v1/sources/{channel_id}/coverage")
+def source_coverage(channel_id: str, date: date, before_attempt: int | None = Query(None, gt=0),
+                    before_round: int | None = Query(None, gt=0), after_article: str | None = Query(None)):
+    try:
+        selected = next(((source, channel) for key, source, channel in source_list() if key == channel_id), None)
+    except ConfigurationError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    if selected is None:
+        raise HTTPException(404, "未找到栏目")
+    source, channel = selected
+    calculated_at = now()
+    if date > calculated_at.date():
+        raise HTTPException(422, "请选择北京时间今天或更早的日期")
+    with connection(read_only=True) as db:
+        db.execute("BEGIN")
+        row = db.execute("SELECT data FROM channels WHERE id=?", (channel_id,)).fetchone()
+        saved = json.loads(row["data"]) if row else {}
+        detail = dated_scan.coverage_detail(db, channel_id, channel, date, calculated_at, source=source["id"],
+                                            before_attempt=before_attempt, before_round=before_round,
+                                            after_article=after_article)
+    return dict(id=channel_id, enabled=effective_enabled(source, channel), status=saved.get("status"),
+                error=saved.get("error"), last_list=saved.get("last_list"),
+                last_backfill_list=saved.get("last_backfill_list"), **detail)
 
 
 @app.post("/api/v1/source-verifications/{verification_id}/open")

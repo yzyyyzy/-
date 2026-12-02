@@ -691,8 +691,10 @@ class FlowTests(unittest.TestCase):
                 with connection() as db:
                     scan = db.execute("SELECT * FROM dated_list_scans").fetchone()
                     self.assertEqual((scan["generation"], scan["total"]), (1, 1))
+                    self.assertEqual(scan["confirmed_page"], 0)
                     self.assertEqual(db.execute("SELECT count(*) FROM dated_list_coverage").fetchone()[0], 1)
-                    self.assertEqual(db.execute("SELECT count(*) FROM backfill_jobs").fetchone()[0], 1)
+                    self.assertEqual(db.execute("SELECT count(*) FROM dated_coverage_invalidations").fetchone()[0], 1)
+                    self.assertEqual(db.execute("SELECT count(*) FROM backfill_jobs").fetchone()[0], 2)
                 await capture_window(client, started + timedelta(minutes=10), started)
 
         asyncio.run(run())

@@ -38,10 +38,13 @@ def norm(value):
 
 
 @contextmanager
-def connection(path=None):
+def connection(path=None, *, read_only=False):
     path = path or DB
-    path.parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(path, timeout=15)
+    if read_only:
+        db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=15)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(path, timeout=15)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys=ON")
     try:
@@ -54,7 +57,7 @@ def connection(path=None):
         db.close()
 
 
-def initialize(path=None):
+def initialize(path=None, *, audit=True):
     with connection(path) as db:
         db.executescript("""
         PRAGMA journal_mode=WAL;
@@ -124,6 +127,9 @@ def initialize(path=None):
           verification_id INTEGER PRIMARY KEY REFERENCES source_verifications(id),
           submitted_at TEXT NOT NULL);
         """)
+        if audit:
+            from coverage_audit import create_schema
+            create_schema(db)
         db.execute("INSERT OR IGNORE INTO rules VALUES(1,?)", (encode(DEFAULT),))
 
 

@@ -5,6 +5,7 @@ from datetime import datetime, time, timedelta
 from hashlib import sha256
 from weakref import WeakValueDictionary
 
+import coverage_audit as audit
 from source_validator import CollectionPaused, SHARED_CHANNEL_ADAPTERS as CHANNELS
 from collector import check_collection, dated_procurement_candidate, dated_procurement_page, dated_procurement_query
 from storage import TZ, connection, encode, now, stamp
@@ -13,6 +14,8 @@ LOG = logging.getLogger("monitor")
 LOCKS = WeakValueDictionary()
 LIVE_JOBS = set()
 TICK = timedelta(milliseconds=1)
+LAST_PAGE = "last_page"
+EMPTY = "empty"
 
 
 def enabled(key, channel):
@@ -73,6 +76,8 @@ def status(db, key, channel):
     oldest = None
     oldest_live = None
     for job in db.execute("SELECT * FROM backfill_jobs WHERE channel=?", (key,)):
+        if not applicable_job(job, query_hash):
+            continue
         gap = first_uncovered(job, job_progress(db, job["id"], query_hash))
         if not gap:
             continue
@@ -88,8 +93,182 @@ def status(db, key, channel):
                 latest_list_coverage=dict(recent) if recent else None), format_bound(oldest_live) if oldest_live else None
 
 
+def interval(start, end):
+    return dict(start=format_bound(start), end=format_bound(end))
+
+
+def applicable_job(job, query_hash):
+    repair = json.loads(job["cursor"]).get("coverage_repair")
+    return not repair or repair == query_hash
+
+
+def coverage_evidence(row, calculated_at):
+    try:
+        lower, upper, completed = (datetime.fromisoformat(row[field]) for field in
+                                   ("lower_bound", "upper_bound", "completed_at"))
+        day = datetime.fromisoformat(row["day"]).date()
+    except (TypeError, ValueError):
+        return None
+    if any(value.tzinfo is None for value in (lower, upper, completed)):
+        return None
+    lower, upper, completed = (value.astimezone(TZ) for value in (lower, upper, completed))
+    # The stored upper bound includes the last observed millisecond.
+    if lower > upper or upper > completed or completed > calculated_at:
+        return None
+    left = max(lower, day_start(day))
+    right = min(upper + TICK, day_start(day + timedelta(days=1)), calculated_at)
+    if left >= right:
+        return None
+    return dict(date=row["day"], generation=row["generation"], **interval(left, right), observed_through=format_bound(upper),
+                reason=row["reason"], confirmed_page=row["confirmed_page"], completed_at=format_bound(completed))
+
+
+def coverage_intervals(evidence, start, end):
+    merged = []
+    for proof in sorted(evidence, key=lambda item: item["start"]):
+        left = max(start, datetime.fromisoformat(proof["start"]))
+        right = min(end, datetime.fromisoformat(proof["end"]))
+        if left >= right:
+            continue
+        if merged and left <= merged[-1][1]:
+            previous_start, previous_end, proofs = merged[-1]
+            proofs.append(proof)
+            merged[-1] = previous_start, max(previous_end, right), proofs
+        else:
+            merged.append((left, right, [proof]))
+    confirmed, unconfirmed = [], []
+    cursor = start
+    for left, right, proofs in merged:
+        if cursor < left:
+            unconfirmed.append(interval(cursor, left))
+        confirmed.append(dict(**interval(left, right), evidence=proofs))
+        cursor = right
+    if cursor < end:
+        unconfirmed.append(interval(cursor, end))
+    return confirmed, unconfirmed
+
+
+def covered_range(value):
+    return tuple(datetime.fromisoformat(value[key]) for key in ("start", "end"))
+
+
+def coverage_detail(db, key, channel, day, calculated_at, *, source=None, before_attempt=None, before_round=None,
+                    after_article=None):
+    calculated_at = datetime.fromisoformat(format_bound(calculated_at.astimezone(TZ)))
+    start = day_start(day)
+    next_day = day_start(day + timedelta(days=1))
+    end = min(next_day, calculated_at)
+    supported = enabled(key, channel)
+    confirmed, unconfirmed, latest = [], [], None
+    metadata = dict(review_pending=[], invalidations=[], rounds=[], attempts=[], reconciliation=None,
+                    next_attempt=None, next_round=None, latest_effective_completion=None)
+    query_hash = fingerprint(channel) if supported else None
+    if supported:
+        conditions = """channel=? AND fingerprint=? AND reason IN (?,?) AND confirmed_page>0"""
+        args = (key, query_hash, LAST_PAGE, EMPTY)
+        query = (key, day.isoformat(), query_hash)
+        invalidations = {r["generation"]: dict(r) for r in db.execute("""SELECT * FROM dated_coverage_invalidations
+            WHERE channel=? AND day=? AND fingerprint=? AND detected_at<=? ORDER BY generation DESC""",
+            (*query, stamp(calculated_at)))}
+        proofs = (coverage_evidence(row, calculated_at) for row in db.execute(
+            f"SELECT * FROM dated_list_coverage WHERE {conditions} AND day=?", (*args, day.isoformat())))
+        valid, invalid = [], []
+        for proof in filter(None, proofs):
+            (invalid if proof["generation"] in invalidations else valid).append(proof)
+        confirmed, unconfirmed = coverage_intervals(valid, start, end)
+        cutoff = stamp(calculated_at + timedelta(seconds=1))[:19]
+        latest = latest_coverage(db, conditions, args, cutoff, calculated_at)
+        metadata.update(audit_detail(db, query, confirmed, unconfirmed, valid, invalid, invalidations,
+                                     source, before_attempt, before_round, after_article))
+        metadata["latest_effective_completion"] = latest_coverage(
+            db, conditions + """ AND NOT EXISTS (SELECT 1 FROM dated_coverage_invalidations i
+                WHERE i.channel=c.channel AND i.day=c.day AND i.fingerprint=c.fingerprint
+                AND i.generation=c.generation AND i.detected_at<=?)""",
+            (*args, stamp(calculated_at)), cutoff, calculated_at)
+    oldest = unconfirmed[0] if unconfirmed else None
+    return dict(date=day.isoformat(), calculated_at=format_bound(calculated_at), target=interval(start, end),
+                evidence_supported=supported, confirmed=confirmed, unconfirmed=unconfirmed,
+                continuous_through=(oldest["start"] if oldest else format_bound(end)) if supported else None,
+                earliest_unconfirmed=oldest, latest_completion=latest,
+                pending_jobs=pending_jobs(db, key, start, end, next_day, query_hash), **metadata)
+
+
+def latest_coverage(db, conditions, args, cutoff, calculated_at):
+    for row in db.execute(f"""SELECT * FROM dated_list_coverage c WHERE {conditions}
+        AND completed_at<? ORDER BY completed_at DESC,upper_bound DESC""", (*args, cutoff)):
+        if proof := coverage_evidence(row, calculated_at):
+            return proof
+
+
+def audit_detail(db, query, confirmed, unconfirmed, valid, invalid, invalidations, source, before_attempt, before_round,
+                 after_article):
+    pending = []
+    for gap in unconfirmed:
+        left, right = covered_range(gap)
+        overlaps, _ = coverage_intervals(invalid, left, right)
+        pending.extend(dict(start=x["start"], end=x["end"]) for x in overlaps)
+    rounds, next_round = audit.page(db, "dated_scan_rounds", "generation", query, before_round, 15)
+    attempts, next_attempt = audit.page(db, "dated_scan_attempts", "id", query, before_attempt, 20)
+    for attempt in attempts:
+        attempt["checks"] = json.loads(attempt["checks"])
+    membership = {row["generation"]: row for row in db.execute("""SELECT generation,reported_total,membership_at
+        FROM dated_scan_rounds WHERE channel=? AND day=? AND fingerprint=? AND membership_at IS NOT NULL""", query)}
+    reconciliation = None
+    if confirmed and source:
+        tracked = [p for p in valid if p["generation"] in membership]
+        members = {}
+        for span in confirmed:
+            left, right = covered_range(span)
+            _, unknown = coverage_intervals(tracked, left, right)
+            if unknown:
+                break
+            remaining = [span]
+            for proof in sorted(tracked, key=lambda p: (p["generation"], p["completed_at"]), reverse=True):
+                proof_start, proof_end = covered_range(proof)
+                uncovered = []
+                for part in remaining:
+                    start, end = covered_range(part)
+                    a, b = max(start, proof_start), min(end, proof_end)
+                    if a >= b:
+                        uncovered.append(part)
+                        continue
+                    for member in audit.round_members(db, query, proof["generation"], a, b):
+                        previous = members.get(member["article_id"])
+                        if previous is None or member["generation"] > previous["generation"]:
+                            members[member["article_id"]] = member
+                    if start < a:
+                        uncovered.append(interval(start, a))
+                    if b < end:
+                        uncovered.append(interval(b, end))
+                remaining = uncovered
+                if not remaining:
+                    break
+        else:
+            totals = [dict(membership[generation]) for generation in sorted({p["generation"] for p in tracked})]
+            reconciliation = dict(**audit.processing_counts(db, query[0], source, members.values(), after_article),
+                                  reported=totals)
+    return dict(review_pending=pending, invalidations=[dict(entry, evidence=[
+                    p for p in invalid if p["generation"] == generation])
+                for generation, entry in invalidations.items()], rounds=rounds, attempts=attempts,
+                next_attempt=next_attempt, next_round=next_round, reconciliation=reconciliation)
+
+
+def pending_jobs(db, key, start, end, next_day, query_hash):
+    jobs = []
+    for row in db.execute("""SELECT id,lower_bound,upper_bound,silent,next_try,error,cursor FROM backfill_jobs
+        WHERE channel=? AND upper_bound>=? AND lower_bound<? ORDER BY lower_bound,id""",
+                          (key, start.isoformat()[:19], next_day.isoformat()[:19])):
+        lower, upper = window(row)
+        left, right = max(start, lower), min(end, upper + TICK)
+        if left < right and applicable_job(row, query_hash):
+            job = dict(row, overlap=interval(left, right))
+            job["coverage_repair"] = bool(json.loads(job.pop("cursor")).get("coverage_repair"))
+            jobs.append(job)
+    return jobs
+
+
 def anchor(records):
-    return [(row["url"], row["published"]) for row in records]
+    return [(audit.source_id(row["url"]), row["published"]) for row in records]
 
 
 def scan_state(db, query):
@@ -111,8 +290,9 @@ def apply_pages(db, query, day, scan, channel, enqueue, on_close, live_job):
         FROM backfill_jobs j LEFT JOIN dated_job_days d
           ON d.job_id=j.id AND d.day=? AND d.fingerprint=?
         WHERE j.channel=? AND j.upper_bound>=? AND j.lower_bound<?
-        ORDER BY j.id""", (day_text, query_hash, key, stamp(day_start(day)),
-                           stamp(day_start(day + timedelta(days=1))))).fetchall()
+        AND coalesce(json_extract(j.cursor,'$.coverage_repair'),?)=?
+        ORDER BY j.id""", (day_text, query_hash, key, stamp(day_start(day))[:19],
+                           stamp(day_start(day + timedelta(days=1)))[:19], query_hash, query_hash)).fetchall()
     if not jobs:
         return 0
     pending = [(job, job["applied_page"] if job["generation"] == generation else 0, *window(job))
@@ -124,6 +304,11 @@ def apply_pages(db, query, day, scan, channel, enqueue, on_close, live_job):
             matching = [job for job, applied, lower, upper in pending
                         if applied < page and lower <= published <= upper]
             if matching and (item := dated_procurement_candidate(row, channel)):
+                if all(json.loads(job["cursor"]).get("coverage_repair") for job in matching):
+                    old = db.execute("SELECT data FROM notices WHERE url=? AND source=?",
+                                     (item["url"], key.rsplit("-", 1)[0])).fetchone()
+                    if old and json.loads(old["data"]).get("published") == item["published"]:
+                        continue
                 # Apply all windows together before a detail worker can see the result.
                 candidates[item["url"]] = (
                     item, 0 if any(job_identity(job) == live_job or job_identity(job) in LIVE_JOBS
@@ -168,11 +353,15 @@ async def advance(fetcher, key, channel, day, *, enqueue, on_close, write_state,
             confirmed = saved["confirmed_page"] if saved else 0
             head = page_records(db, query, 1) if confirmed else []
             tail = page_records(db, query, confirmed) if confirmed > 1 else head
+            old_generation = saved["generation"] if saved else 0
+            round_row = db.execute("""SELECT * FROM dated_scan_rounds
+                WHERE channel=? AND day=? AND fingerprint=? AND generation=?""", (*query, old_generation)).fetchone()
         started = stamp()
         if saved and saved["next_try"] > started and live_job is None:
             return None, saved["error"], saved["next_try"]
 
         last_read = None
+        checks = []
 
         async def read(page, action):
             nonlocal last_read
@@ -181,20 +370,30 @@ async def advance(fetcher, key, channel, day, *, enqueue, on_close, write_state,
                 response = await dated_procurement_page(
                     fetcher, channel, page - 1, day_start(day), day_end(day), with_total=True)
                 last_read = stamp()
+                checks.append(dict(page=page, action=action, total=response[2],
+                                   digest=audit.digest(anchor(response[0]))))
                 return response
+            except Exception:
+                checks.append(dict(page=page, action=action, result="failed"))
+                raise
             finally:
                 LOG.info("政采列表请求 %s %s %s page=%s %s %s",
                          key, query[1], query[2][:12], page, purpose, action)
 
         def verify(actual, expected):
             if actual[2] != saved["total"] or anchor(actual[0]) != anchor(expected):
-                raise ListChanged("列表锚点或总数变化，待重新校验")
+                check = checks[-1]
+                check.update(expected_total=saved["total"], expected_digest=audit.digest(anchor(expected)))
+                raise ListChanged(f"第 {check['page']} 页列表锚点或总数变化，待重新校验")
 
         new_page = None
         refreshed = False
         complete = bool(confirmed and saved["complete"])
         reset = False
         checked = False
+        sweep_started = round_row["sweep_started"] if round_row else None
+        next_middle = round_row["next_middle"] if round_row else 2
+        observed = None
         try:
             if not confirmed:
                 records, complete, total = await read(1, "new")
@@ -206,10 +405,27 @@ async def advance(fetcher, key, channel, day, *, enqueue, on_close, write_state,
                     records, complete, total = actual
                     new_page = 1
                     reset = True
-                elif complete and through and datetime.fromisoformat(saved["observed_at"]) < through:
+                    checks[-1].update(expected_total=saved["total"], expected_digest=audit.digest(anchor(head)))
+                    changed = "第 1 页列表锚点或总数变化，待重新校验"
+                    check_collection(fetcher)
+                    with connection() as db:
+                        db.execute("BEGIN IMMEDIATE")
+                        audit.save_round(db, query, saved)
+                        audit.invalidate(db, query, old_generation, last_read, changed, last_read)
+                        audit.attempt(db, query, old_generation, started, last_read, "changed", checks, changed)
+                elif complete:
+                    sweep_started = sweep_started or started
                     if confirmed > 1:
                         verify(await read(confirmed, "tail"), tail)
-                    refreshed = True
+                    if next_middle < confirmed:
+                        with connection(read_only=True) as db:
+                            middle = page_records(db, query, next_middle)
+                        verify(await read(next_middle, "middle"), middle)
+                        next_middle += 1
+                    if next_middle >= confirmed:
+                        observed = sweep_started
+                        refreshed = observed > saved["observed_at"] or not (round_row and round_row["membership_at"])
+                        sweep_started, next_middle = None, 2
             elif not complete:
                 verify(await read(confirmed, "anchor"), tail)
                 records, complete, total = await read(confirmed + 1, "new")
@@ -223,9 +439,9 @@ async def advance(fetcher, key, channel, day, *, enqueue, on_close, write_state,
             with connection() as db:
                 db.execute("BEGIN IMMEDIATE")
                 if new_page and new_page > 1:
-                    seen = {row["url"] for page in db.execute("""SELECT records FROM dated_list_pages
+                    seen = {audit.source_id(row["url"]) for page in db.execute("""SELECT records FROM dated_list_pages
                         WHERE channel=? AND day=? AND fingerprint=?""", query) for row in json.loads(page["records"])}
-                    if seen.intersection(row["url"] for row in records):
+                    if seen.intersection(audit.source_id(row["url"]) for row in records):
                         raise ListChanged("列表续页重复返回公告，待重新校验")
                 finished = stamp()
                 if new_page == 1:
@@ -236,25 +452,39 @@ async def advance(fetcher, key, channel, day, *, enqueue, on_close, write_state,
                         generation=excluded.generation,observed_at=excluded.observed_at,confirmed_page=1,
                         total=excluded.total,complete=excluded.complete,last_read=excluded.last_read""",
                                (*query, (saved["generation"] if saved else 0) + 1, started, total, complete, finished))
+                    audit.replacement(db, query, old_generation + 1)
                 elif new_page:
                     db.execute("""UPDATE dated_list_scans SET confirmed_page=?,complete=?,last_read=?
                         WHERE channel=? AND day=? AND fingerprint=?""", (new_page, complete, finished, *query))
                 elif checked:
                     db.execute("""UPDATE dated_list_scans SET last_read=?,observed_at=?
                         WHERE channel=? AND day=? AND fingerprint=?""",
-                               (finished, started if refreshed else saved["observed_at"], *query))
+                               (finished, observed if refreshed else saved["observed_at"], *query))
                 if new_page:
                     db.execute("INSERT INTO dated_list_pages VALUES(?,?,?,?,?)", (*query, new_page, encode(records)))
                 if new_page or checked:
                     db.execute("""UPDATE dated_list_scans SET next_try='',error='',failures=0
                         WHERE channel=? AND day=? AND fingerprint=?""", query)
                 scan = scan_state(db, query)
+                if new_page or checked:
+                    audit.save_round(db, query, scan)
+                    audit.attempt(db, query, scan["generation"], started, finished,
+                                  "complete" if scan["complete"] and (new_page or refreshed) else
+                                  "checked" if checked and not reset else "advanced", checks)
+                if checked and not reset and complete:
+                    db.execute("""UPDATE dated_scan_rounds SET sweep_started=?,next_middle=?
+                        WHERE channel=? AND day=? AND fingerprint=? AND generation=?""",
+                               (sweep_started, next_middle, *query, scan["generation"]))
                 if scan["complete"] and (new_page or refreshed):
                     observed = min(day_end(day), datetime.fromisoformat(scan["observed_at"]))
                     last = records if new_page else tail
                     db.execute("""INSERT OR IGNORE INTO dated_list_coverage VALUES(?,?,?,?,?,?,?,?,?)""",
                                (*query, scan["generation"], format_bound(day_start(day)), format_bound(observed),
-                                scan["confirmed_page"], finished, "empty" if not last else "last_page"))
+                                scan["confirmed_page"], finished, EMPTY if not last else LAST_PAGE))
+                    if new_page or not (round_row and round_row["membership_at"]):
+                        audit.snapshot_membership(db, query, scan["generation"], finished, (
+                            row for page in range(1, scan["confirmed_page"] + 1)
+                            for row in page_records(db, query, page) if dated_procurement_candidate(row, channel)))
                 count = apply_pages(db, query, day, scan, channel, enqueue, on_close, live_job)
                 if new_page or checked:
                     update = {"last_list" if live_job is not None else "last_backfill_list": finished}
@@ -280,8 +510,9 @@ async def advance(fetcher, key, channel, day, *, enqueue, on_close, write_state,
                            (*query, last_read or "", retry, error, failures))
                 if last_read:
                     write_state(db, key, {"last_list" if live_job is not None else "last_backfill_list": last_read})
+                audit.attempt(db, query, old_generation, started, stamp(),
+                              "changed" if isinstance(exc, ListChanged) else "failed", checks, error)
                 if isinstance(exc, ListChanged):
-                    db.execute("DELETE FROM dated_list_pages WHERE channel=? AND day=? AND fingerprint=?", query)
-                    db.execute("""UPDATE dated_list_scans SET confirmed_page=0,complete=0
-                        WHERE channel=? AND day=? AND fingerprint=?""", query)
+                    audit.save_round(db, query, saved)
+                    audit.invalidate(db, query, old_generation, stamp(), error, retry)
             return None, error, retry

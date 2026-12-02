@@ -97,7 +97,7 @@ class SourceMigrationTests(unittest.TestCase):
         self.path = Path(directory.name) / "old.sqlite3"
         self.backup = Path(directory.name) / "backup.sqlite3"
         self.mapping = {"zj-cg:0": "zj-cg-notice"}
-        storage.initialize(self.path)
+        storage.initialize(self.path, audit=False)
         with closing(sqlite3.connect(self.path)) as db, db:
             db.executescript("""
               INSERT INTO channels VALUES('zj-cg:0','{"next_at":"later"}');
