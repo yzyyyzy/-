@@ -5,13 +5,10 @@ from datetime import datetime, time, timedelta
 from hashlib import sha256
 from weakref import WeakValueDictionary
 
-from collector import dated_procurement_candidate, dated_procurement_page, dated_procurement_query
+from source_validator import CollectionPaused, SHARED_CHANNEL_ADAPTERS as CHANNELS
+from collector import check_collection, dated_procurement_candidate, dated_procurement_page, dated_procurement_query
 from storage import TZ, connection, encode, now, stamp
 
-CHANNELS = {
-    "zj-cg:0": "zj-procurement", "zj-cg:1": "zj-procurement",
-    "sh-cg:0": "sh-procurement", "sh-cg:1": "sh-procurement",
-}
 LOG = logging.getLogger("monitor")
 LOCKS = WeakValueDictionary()
 LIVE_JOBS = set()
@@ -179,6 +176,7 @@ async def advance(fetcher, key, channel, day, *, enqueue, on_close, write_state,
 
         async def read(page, action):
             nonlocal last_read
+            check_collection(fetcher)
             try:
                 response = await dated_procurement_page(
                     fetcher, channel, page - 1, day_start(day), day_end(day), with_total=True)
@@ -221,6 +219,7 @@ async def advance(fetcher, key, channel, day, *, enqueue, on_close, write_state,
                 if complete:
                     verify(await read(1, "finish"), head)
 
+            check_collection(fetcher)
             with connection() as db:
                 db.execute("BEGIN IMMEDIATE")
                 if new_page and new_page > 1:
@@ -264,7 +263,10 @@ async def advance(fetcher, key, channel, day, *, enqueue, on_close, write_state,
                             date=query[1], page=new_page, time=finished, restarted=reset)
                     write_state(db, key, update)
                 return (scan["confirmed_page"], count), "", ""
+        except CollectionPaused:
+            raise
         except Exception as exc:
+            check_collection(fetcher)
             error = str(exc)[:220] or type(exc).__name__
             failures = (saved["failures"] if saved else 0) + 1
             retry = stamp(now() + timedelta(seconds=min(60 * 2 ** min(failures - 1, 6), 3600)))

@@ -12,19 +12,20 @@ from pydantic import BaseModel, Field, model_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from fujian_session import FujianSession, SOURCE, VerificationChanged
-from monitor import feishu_setup_status, loop, schedule, schedule_backfill, schedule_details, send_due, send_verification_notifications, settings, source_list, states, targets
-from storage import KINDS, REGIONS, ROOT, connection, encode, initialize, matches, rule, stamp
+from migrate_channel_ids import initialize_runtime
+from source_validator import CollectionPaused, ConfigurationError
+from monitor import fujian_channels, feishu_setup_status, loop, schedule, schedule_backfill, schedule_details, send_due, send_verification_notifications, settings, source_list, states, targets
+from storage import KINDS, REGIONS, ROOT, connection, encode, matches, rule, stamp
 
 
 @asynccontextmanager
 async def lifespan(app):
-    initialize()
-    managed = {key: channel for key, source, channel in source_list()
-               if source["id"] == SOURCE and source.get("enabled", True) and source.get("manual_verification")}
-    fujian = FujianSession(managed) if managed else None
+    initialize_runtime()
+    fujian = FujianSession({}, channel_provider=fujian_channels)
     app.state.fujian = fujian
     with connection() as db:
-        db.execute("UPDATE source_verifications SET opened_at=NULL WHERE source=? AND recovered_at IS NULL", (SOURCE,))
+        db.executemany("""UPDATE source_verifications SET opened_at=NULL
+            WHERE source=? AND channel=? AND recovered_at IS NULL""", ((SOURCE, key) for key in fujian.channels))
     tasks = [asyncio.create_task(loop(action, interval)) for action, interval in (
         (lambda: schedule(fujian), 15), (schedule_details, 15), (lambda: schedule_backfill(fujian), 15),
         (lambda: send_due(settings()), 20))]
@@ -151,7 +152,10 @@ def deliveries():
 
 @app.get("/api/v1/sources")
 def sources():
-    return states()
+    try:
+        return states()
+    except ConfigurationError as exc:
+        raise HTTPException(503, str(exc)) from exc
 
 
 @app.post("/api/v1/source-verifications/{verification_id}/open")
@@ -164,7 +168,7 @@ async def open_source_verification(verification_id: int, request: Request):
         raise HTTPException(409, "福建省站人工接管未启用")
     try:
         await request.app.state.fujian.open_verification(verification_id)
-    except VerificationChanged as exc:
+    except (VerificationChanged, CollectionPaused) as exc:
         raise HTTPException(409, str(exc)) from exc
     except (OSError, TimeoutError, ValueError, PlaywrightError) as exc:
         raise HTTPException(503, "福建省站窗口未能加载，请检查连接后重试") from exc

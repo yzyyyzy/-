@@ -186,18 +186,20 @@ async function loadSources(){
   $('source-table').innerHTML=table(['来源 / 栏目','采集状态','最近读取列表','连续扫描至','详情最近入库','待补与失败'],data.map(x=>[
     e(x.source)+'<br>'+link(x.url,x.name),
     '<span class="badge '+(x.verification?.active||['不可用','部分可用','覆盖缺口'].includes(x.status)?'bad':'')+'">'+
-      e(x.enabled?(x.verification?.active?x.verification.state:x.status||'待采集'):'暂未启用')+'</span>'+
+      e(x.enabled?(x.verification?.active?x.verification.state:x.status||'待采集'):(x.disabled_reason||'暂未启用'))+'</span>'+
+      '<br><small>'+e('来源 '+(x.source_enabled?'启用':'停用')+' / 栏目 '+(x.channel_enabled?'启用':'停用'))+'</small>'+
       (x.enabled&&x.verification?.active&&x.id===x.verification.trigger_channel?
         '<br><button data-open-verification="'+e(x.verification.id)+'">打开验证窗口</button>':''),
     x.last_list ? date(x.last_list) : '—',x.coverage_through ? date(x.coverage_through) : '—',
     x.last_ingest ? date(x.last_ingest) : '—',
     [x.error,
       x.verification&&x.id===x.verification.trigger_channel ?
-        (x.verification.active?'受阻栏目 '+x.verification.affected_channels.join('、')+
+        (x.verification.active?'受阻栏目 '+(x.verification.menu_name||x.verification.trigger_name||x.name)+
           (x.verification.oldest_pending?' · 最早待补 '+date(x.verification.oldest_pending):''):
-          '已恢复采集 '+date(x.verification.recovered_at))+' · 飞书 '+x.verification.reminder:'',
+          (x.verification.recovered_at?'已恢复采集 '+date(x.verification.recovered_at):x.verification.state))+' · 飞书 '+x.verification.reminder:'',
       x.verification?.active&&x.id===x.verification.trigger_channel&&x.verification.menu_name?
-        '请先在官网选择「'+x.verification.menu_name+'」，再输入验证码并点击查询':'',
+        '点击「打开验证窗口」，在已打开的「'+x.verification.menu_name+'」输入验证码并点击「查询」':'',
+      x.backfill?.total?'待补任务 '+x.backfill.total+' 个':'',
       x.pending_details?'详情待处理 · 最新 '+x.pending_live+' · 历史 '+x.pending_history+' · 后台复核 '+x.pending_review:'',
       x.detail_failures?'详情失败待重试 '+x.detail_failures+' 条':'',
       x.backfill_blocked?'历史详情积压 '+x.pending_history+' 条，暂停扫历史列表':'',

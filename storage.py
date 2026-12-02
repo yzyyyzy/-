@@ -115,11 +115,14 @@ def initialize(path=None):
           detected_at TEXT NOT NULL, opened_at TEXT, recovered_at TEXT, latest_checked_at TEXT,
           reminder_next_try TEXT NOT NULL, reminder_attempts INTEGER NOT NULL DEFAULT 0,
           reminder_sent_at TEXT, reminder_cancelled_at TEXT, reminder_error TEXT);
-        CREATE UNIQUE INDEX IF NOT EXISTS source_verifications_active
-          ON source_verifications(source) WHERE recovered_at IS NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS source_verifications_active_channel
+          ON source_verifications(source,channel) WHERE recovered_at IS NULL;
         CREATE TABLE IF NOT EXISTS source_verification_confirmations(
           verification_id INTEGER PRIMARY KEY REFERENCES source_verifications(id),
           next_try TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, sent_at TEXT, error TEXT);
+        CREATE TABLE IF NOT EXISTS source_verification_manual_evidence(
+          verification_id INTEGER PRIMARY KEY REFERENCES source_verifications(id),
+          submitted_at TEXT NOT NULL);
         """)
         db.execute("INSERT OR IGNORE INTO rules VALUES(1,?)", (encode(DEFAULT),))
 

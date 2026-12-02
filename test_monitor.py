@@ -15,7 +15,7 @@ import storage
 import dated_scan
 import fujian_session
 from collector import FujianDetailUnavailable, detail, extract, fujian_detail, list_rows, lost_overlap, read_sources, recover_fujian_detail, scan_list, shanghai_notice_path
-from monitor import backfill_step, capture, choose_backfill, enqueue, process_detail, ready_details, send_verification_reminder, settings, state_save, states
+from monitor import fujian_channels, source_list, backfill_step, capture, choose_backfill, enqueue, process_detail, ready_details, send_verification_reminder, settings, state_save, states
 from notice_fields import parse_fields
 from storage import TZ, connection, ingest, initialize, now, reminders, stamp
 from webapp import app
@@ -39,7 +39,7 @@ class FlowTests(unittest.TestCase):
 
     def test_fujian_challenge_preserves_checkpoint_and_prioritizes_latest_on_recovery(self):
         source = next(source for source in read_sources() if source["id"] == "fj-cg")
-        key, channel = "fj-cg:0", source["channels"][0]
+        key, channel = "fj-cg-notice", source["channels"][0]
         session = fujian_session.FujianSession({key: channel})
         visible = dict(captcha=True, loading=False, menu="采购公告", rows=[["/old", "旧公告"]], empty=False, page=1)
 
@@ -74,7 +74,7 @@ class FlowTests(unittest.TestCase):
                 updated = db.execute("SELECT cursor,silent FROM backfill_jobs").fetchone()
                 self.assertEqual(json.loads(updated["cursor"])["anchors"], checkpoint["anchors"])
                 self.assertEqual(updated["silent"], 1)
-                self.assertEqual(fujian_session.record_challenge(db, "fj-cg:1"), incident["id"])
+                self.assertEqual(fujian_session.record_challenge(db, "fj-cg-correction"), incident["id"])
             await session.open_verification(incident["id"])
             await session.open_verification(incident["id"])
             self.assertEqual(session.page.brought_forward, 2)
@@ -89,7 +89,7 @@ class FlowTests(unittest.TestCase):
             await session.observe()
             with connection() as db:
                 self.assertIsNotNone(fujian_session.active_verification(db))
-            visible.update(empty=True)
+            visible.update(empty=True, fresh=True)
             await session.observe()
             with patch.object(session, "wait_view", new_callable=AsyncMock) as wait_view:
                 same_page, verified = await session.prepare(key, channel, refresh=True)
@@ -99,8 +99,7 @@ class FlowTests(unittest.TestCase):
             with connection() as db:
                 self.assertIsNone(fujian_session.active_verification(db))
                 self.assertEqual(fujian_session.pending_latest(db)["channel"], key)
-                self.assertEqual(db.execute("SELECT verification_id FROM source_verification_confirmations").fetchone()[0],
-                                 incident["id"])
+                self.assertIsNone(db.execute("SELECT verification_id FROM source_verification_confirmations").fetchone())
                 self.assertEqual(db.execute("SELECT count(*) FROM backfill_jobs").fetchone()[0], 1)
                 self.assertIsNotNone(db.execute("SELECT reminder_cancelled_at FROM source_verifications").fetchone()[0])
                 db.execute("UPDATE source_verifications SET reminder_sent_at=? WHERE id=?", (stamp(), incident["id"]))
@@ -125,14 +124,15 @@ class FlowTests(unittest.TestCase):
 
         asyncio.run(run())
 
-    def test_fujian_reminder_retries_without_an_open_browser(self):
-        key = "fj-cg:0"
+    def test_fujian_confirmed_reminder_retries(self):
+        key = "fj-cg-notice"
         with connection() as db:
             first_id = fujian_session.record_challenge(db, key)
         config = {"FEISHU_SECRET": "fixture-secret"}
         destinations = {"飞书": "https://example.test/feishu", "Webhook": "https://example.test/other"}
-        session = fujian_session.FujianSession({})
+        session = fujian_session.FujianSession(fujian_channels())
         requests = []
+        session.block_observation = (first_id, session.page, 0, True)
 
         def respond(request):
             self.assertEqual(str(request.url), destinations["飞书"])
@@ -152,14 +152,11 @@ class FlowTests(unittest.TestCase):
 
         asyncio.run(run())
         self.assertEqual(len(requests), 2)
-        self.assertIn("【待人工验证】福建省政府采购网 · 采购公告", requests[1]["content"]["text"])
-        self.assertEqual(requests[1]["content"]["text"].splitlines()[-6:], [
+        self.assertIn("【待人工验证】福建省政府采购网\n受阻栏目：采购公告", requests[1]["content"]["text"])
+        self.assertEqual(requests[1]["content"]["text"].splitlines()[-3:], [
             "1. 打开本机后台网页（http://127.0.0.1:8765/）",
-            "2. 点击「采集状态」",
-            "3. 点击「打开验证窗口」",
-            "4. 在官网左侧点击「采购公告」",
-            "5. 输入官网显示的验证码",
-            "6. 点击「查询」",
+            "2. 进入「采集状态」，点击该栏的「打开验证窗口」",
+            "3. 在已打开的目标栏目输入验证码，点击「查询」",
         ])
         self.assertNotIn(config["FEISHU_SECRET"], json.dumps(requests[1]))
         with connection() as db:
@@ -170,16 +167,155 @@ class FlowTests(unittest.TestCase):
 
     def test_fujian_reminder_names_the_triggering_menu(self):
         async def run():
-            session = fujian_session.FujianSession({})
+            session = fujian_session.FujianSession(fujian_channels())
             with patch("monitor.send_feishu", new_callable=AsyncMock) as sender:
-                for index, menu in enumerate(("采购公告", "更正公告", "采购意向公开")):
+                for key, channel in session.channels.items():
+                    menu = channel["actions"][0]["text"]
                     with connection() as db:
                         db.execute("UPDATE source_verifications SET recovered_at=?,latest_checked_at=?", (stamp(), stamp()))
-                        fujian_session.record_challenge(db, f"fj-cg:{index}")
+                        incident = fujian_session.record_challenge(db, key)
+                    session.block_observation = (incident, session.page, 0, True)
                     await send_verification_reminder(None, {}, {"飞书": "https://example.test/"}, session)
                     lines = sender.await_args.args[-1]
-                    self.assertEqual(lines[0], f"【待人工验证】福建省政府采购网 · {menu}")
-                    self.assertIn(f"4. 在官网左侧点击「{menu}」", lines)
+                    self.assertEqual(lines[0], "【待人工验证】福建省政府采购网")
+                    self.assertEqual([line for line in lines if line.startswith("受阻栏目：")],
+                                     [f"受阻栏目：{menu}"])
+
+        asyncio.run(run())
+
+    def test_fujian_notice_requires_six_seconds_of_observed_blocking(self):
+        channel = fujian_channels()["fj-cg-notice"]
+        session = fujian_session.FujianSession({channel["id"]: channel})
+        state = dict(captcha=True, loading=False, menu="采购公告", rows=[], empty=False, page=1)
+
+        class Page:
+            url = channel["url"]
+
+            def is_closed(self):
+                return False
+
+            async def evaluate(self, *_):
+                return state
+
+        session.page = Page()
+        with connection() as db:
+            incident = fujian_session.record_challenge(db, channel["id"])
+
+        async def run():
+            with patch("fujian_session.monotonic") as clock, patch(
+                    "monitor.send_feishu", new_callable=AsyncMock) as send:
+                targets = {"飞书": "https://example.test"}
+                for seconds in (0, 2, 5):
+                    clock.return_value = seconds
+                    await session.observe()
+                    await send_verification_reminder(None, {}, targets, session)
+                send.assert_not_awaited()
+                clock.return_value = 6
+                await session.observe()
+                await send_verification_reminder(None, {}, targets, session)
+                await send_verification_reminder(None, {}, targets, session)
+                send.assert_awaited_once()
+                self.assertTrue(session.can_remind(incident))
+                state.update(captcha=False, rows=[["新结果"]], fresh=True)
+                await session.observe()
+                self.assertFalse(session.can_remind(incident))
+                with connection() as db:
+                    self.assertIsNone(session.active(db))
+                    self.assertEqual(db.execute("SELECT count(*) FROM source_verification_confirmations").fetchone()[0], 0)
+
+        asyncio.run(run())
+
+    def test_fujian_reminder_recovers_from_closed_browser_without_dashboard(self):
+        from playwright.async_api import Error as PlaywrightError
+
+        channel = fujian_channels()["fj-cg-notice"]
+        key = channel["id"]
+        session = fujian_session.FujianSession({key: channel})
+        state = dict(captcha=True, loading=False, menu="采购公告", rows=[], empty=False)
+
+        class Page:
+            url = channel["url"]
+
+            def is_closed(self):
+                return False
+
+            async def evaluate(self, *_):
+                return state
+
+        previous = session.page = Page()
+        with connection() as db:
+            verification_id = fujian_session.record_challenge(db, key)
+        session.position_probe = (verification_id, 0)
+        session.page_closed(previous)
+        replacement = Page()
+
+        async def reopen():
+            if session.page is None and clock.return_value == 0:
+                raise PlaywrightError("browser closed during launch")
+            session.page = replacement
+            return replacement
+
+        async def run():
+            with patch.object(session, "position_verification", new_callable=AsyncMock), patch.object(
+                    session, "browser_page", side_effect=reopen) as open_page, patch(
+                    "monitor.send_feishu", new_callable=AsyncMock) as send:
+                destinations = {"飞书": "https://example.test"}
+                for tick in (0, 4, 10, 16):
+                    clock.return_value = tick
+                    await session.observe()
+                self.assertEqual(open_page.await_count, 2)
+                self.assertTrue(session.can_remind(verification_id))
+                session.page_closed(replacement)
+                await send_verification_reminder(None, {}, destinations, session)
+                await send_verification_reminder(None, {}, destinations, session)
+                send.assert_awaited_once()
+                with connection() as db:
+                    row = session.active(db)
+                    self.assertIsNone(row["opened_at"])
+                    self.assertIsNotNone(row["reminder_sent_at"])
+
+        with patch("fujian_session.monotonic") as clock:
+            asyncio.run(run())
+
+    def test_fujian_new_window_after_recovery_gets_its_own_reminder_id(self):
+        key = "fj-cg-notice"
+        session = fujian_session.FujianSession(fujian_channels())
+        with connection() as db:
+            first = fujian_session.record_challenge(db, key)
+            db.execute("UPDATE source_verifications SET recovered_at=?,reminder_sent_at=? WHERE id=?",
+                       (stamp(), stamp(), first))
+            session.challenged(db, key)
+            newer = session.active(db)
+            self.assertGreater(newer["id"], first)
+            self.assertIsNone(newer["reminder_sent_at"])
+            history = db.execute("SELECT recovered_at,reminder_sent_at FROM source_verifications WHERE id=?",
+                                 (first,)).fetchone()
+            self.assertTrue(all(history))
+
+    def test_fujian_startup_checks_before_its_persisted_next_at(self):
+        from monitor import schedule
+
+        key = "fj-cg-notice"
+        source, channel = next((s, c) for cid, s, c in source_list() if cid == key)
+        session = fujian_session.FujianSession({key: channel})
+        state_save(key, {"next_at": stamp(now() + timedelta(hours=1))})
+
+        async def run():
+            checked = asyncio.Event()
+
+            async def capture_probe(*args):
+                checked.set()
+
+            with patch("monitor.enabled_channels", return_value={key: (source, channel)}), patch(
+                    "monitor.capture", side_effect=capture_probe) as scan:
+                task = asyncio.create_task(schedule(session))
+                try:
+                    await asyncio.wait_for(checked.wait(), timeout=2)
+                    self.assertEqual(scan.await_args.args[1], key)
+                    self.assertFalse(session.scan_after_window_close)
+                finally:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
 
         asyncio.run(run())
 
@@ -187,7 +323,7 @@ class FlowTests(unittest.TestCase):
         from monitor import send_verification_notifications
 
         async def run():
-            session = fujian_session.FujianSession({})
+            session = fujian_session.FujianSession(fujian_channels())
             sent = asyncio.Event()
             async def send(*args):
                 sent.set()
@@ -200,7 +336,12 @@ class FlowTests(unittest.TestCase):
                     try:
                         await asyncio.sleep(0)
                         with connection() as db:
-                            session.challenged(db, "fj-cg:0")
+                            session.challenged(db, "fj-cg-notice")
+                            incident = session.active(db)["id"]
+                        await asyncio.sleep(0)
+                        sender.assert_not_awaited()
+                        session.block_observation = (incident, session.page, 0, True)
+                        session.notification_ready.set()
                         await asyncio.wait_for(sent.wait(), timeout=2)
                         with connection() as db:
                             db.execute("UPDATE source_verifications SET recovered_at=?,reminder_sent_at=NULL",
@@ -217,14 +358,17 @@ class FlowTests(unittest.TestCase):
         from monitor import send_verification_confirmation
 
         source = next(s for s in read_sources() if s["id"] == "fj-cg")
-        key = "fj-cg:1"
+        key = "fj-cg-correction"
         with connection() as db:
             old = fujian_session.record_challenge(db, key)
             db.execute("UPDATE source_verifications SET recovered_at=?,latest_checked_at=? WHERE id=?",
                        (stamp(), stamp(), old))
+            db.execute("INSERT INTO source_verification_confirmations(verification_id,next_try) VALUES(?,?)",
+                       (old, stamp()))
             current = fujian_session.record_challenge(db, key)
             db.execute("INSERT INTO source_verification_confirmations(verification_id,next_try) VALUES(?,?)",
                        (current, stamp()))
+            db.execute("INSERT INTO source_verification_manual_evidence VALUES(?,?)", (current, stamp()))
 
         async def run():
             host = {"飞书": "https://example.test/feishu"}
@@ -240,7 +384,8 @@ class FlowTests(unittest.TestCase):
                 self.assertEqual(sender.await_count, 1)
                 with connection() as db:
                     self.assertEqual(fujian_session.record_challenge(db, key), current)
-                    db.execute("UPDATE source_verification_confirmations SET next_try=?", (stamp(),))
+                    db.execute("UPDATE source_verification_confirmations SET next_try=? WHERE verification_id=?",
+                               (stamp(), current))
                 sender.side_effect = None
                 session = fujian_session.FujianSession({key: source["channels"][1]})
                 await send_verification_confirmation(None, {}, host, session)
@@ -251,12 +396,15 @@ class FlowTests(unittest.TestCase):
                 await send_verification_confirmation(None, {}, host, session)
                 self.assertEqual(sender.await_count, 2)
                 self.assertIn("【验证成功】福建省政府采购网 · 更正公告", sender.await_args.args[-1])
+                with connection() as db:
+                    self.assertEqual(tuple(db.execute("""SELECT attempts,sent_at FROM
+                        source_verification_confirmations WHERE verification_id=?""", (old,)).fetchone()), (0, None))
 
         asyncio.run(run())
 
     def test_fujian_navigation_failure_does_not_create_verification(self):
         source = next(source for source in read_sources() if source["id"] == "fj-cg")
-        key = "fj-cg:0"
+        key = "fj-cg-notice"
         fetcher = type("Fetcher", (), {"fujian_session": fujian_session.FujianSession({})})()
         with patch("monitor.scan_list", side_effect=ValueError("ERR_CONNECTION_CLOSED")):
             asyncio.run(capture(fetcher, key, source, source["channels"][0], {}, {}))
@@ -265,7 +413,7 @@ class FlowTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM backfill_jobs").fetchone()[0], 1)
 
     def test_shanghai_detail_backpressure_prioritizes_one_background_slot(self):
-        targeted = "sh-gg:0"
+        targeted = "sh-gg-purchase"
         channels = {"other:0": None, targeted: None}
         draining = set()
         with connection() as db:
@@ -288,7 +436,7 @@ class FlowTests(unittest.TestCase):
         anchor = shanghai_notice_path(f"window.open('{original}')")
         self.assertFalse(lost_overlap({"anchors": [anchor]}, [shanghai_notice_path(changed)]))
         self.assertTrue(lost_overlap({"anchors": [anchor]}, ["/jyxxzcgg/9193282"]))
-        key = "sh-gg:0"
+        key = "sh-gg-purchase"
         row = notice("sh-c", url=original)
         with connection() as db:
             enqueue(db, key, [row], stamp(), 1, silent=True)
@@ -435,7 +583,7 @@ class FlowTests(unittest.TestCase):
         with connection() as db:
             db.execute("""INSERT INTO backfill_jobs(channel,lower_bound,upper_bound,silent,cursor,next_try)
                           VALUES(?,?,?,?,?,?)""",
-                       ("zj-cg:0", stamp(lower), stamp(upper), 1,
+                       ("zj-cg-notice", stamp(lower), stamp(upper), 1,
                         storage.encode(dict(page=7, recognized=True, anchors=["old-browser-page"])), stamp()))
         asyncio.run(step(load_job()))
         job = load_job()
@@ -449,7 +597,7 @@ class FlowTests(unittest.TestCase):
         self.assertIn("数据缺失", load_job()["error"])
         self.assertEqual(scan()["confirmed_page"], 1)
         with connection() as db:
-            state = json.loads(db.execute("SELECT data FROM channels WHERE id='zj-cg:0'").fetchone()[0])
+            state = json.loads(db.execute("SELECT data FROM channels WHERE id='zj-cg-notice'").fetchone()[0])
             self.assertEqual(state["last_backfill_list"], stamp(after_anchor))
             self.assertLess(state["last_backfill_progress"]["time"], state["last_backfill_list"])
             db.execute("UPDATE dated_list_scans SET next_try=''")
@@ -488,7 +636,7 @@ class FlowTests(unittest.TestCase):
 
         with connection() as db:
             db.executemany("""INSERT INTO backfill_jobs(channel,lower_bound,upper_bound,silent,cursor,next_try)
-                VALUES('zj-cg:0',?,?,?,'{}',?)""", [
+                VALUES('zj-cg-notice',?,?,?,'{}',?)""", [
                 (stamp(midnight - timedelta(minutes=10)), stamp(midnight + timedelta(minutes=10)), 1, stamp()),
                 (stamp(midnight + timedelta(minutes=8)), stamp(midnight + timedelta(minutes=20)), 0, stamp()),
             ])
@@ -532,7 +680,7 @@ class FlowTests(unittest.TestCase):
                          history_initialized=True)
             with (patch("monitor.now", return_value=at), patch("dated_scan.now", return_value=at),
                   patch("storage.now", return_value=at)):
-                await capture(fetcher, "sh-cg:0", source, channel, state, {})
+                await capture(fetcher, "sh-cg-notice", source, channel, state, {})
 
         async def run():
             async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
@@ -558,20 +706,20 @@ class FlowTests(unittest.TestCase):
             self.assertEqual(last, dated_scan.format_bound(started + timedelta(minutes=10)))
 
     def test_first_week_backfill_gets_a_turn_under_low_latest_pressure(self):
-        configs = {f"{source['id']}:{index}": (source, channel)
-                   for source in read_sources() for index, channel in enumerate(source["channels"])}
+        configs = {key: (source, channel)
+                   for key, source, channel in source_list()}
         finish = datetime(2026, 12, 1, 10, tzinfo=TZ)
         new, *history = [dict(channel=key, silent=silent, cursor="{}", upper_bound=stamp(finish),
                               lower_bound=stamp(finish - duration))
                          for key, silent, duration in [
-                             ("zj-cg:0", 0, timedelta(minutes=25)),
-                             ("zj-cg:1", 1, timedelta(days=7)),
-                             ("sh-cg:1", 1, timedelta(days=7)),
+                             ("zj-cg-notice", 0, timedelta(minutes=25)),
+                             ("zj-cg-intention", 1, timedelta(days=7)),
+                             ("sh-cg-intention", 1, timedelta(days=7)),
                          ]]
         jobs = [new, *history]
         self.assertEqual(choose_backfill(jobs, configs, {}, set(), 2, {}), (new, False))
-        self.assertEqual(choose_backfill(jobs, configs, {}, set(), 3, {"sh-cg:1": 4}), (history[0], True))
-        self.assertEqual(choose_backfill(jobs, configs, {}, {"zj-cg:1"}, 3, {}), (history[1], True))
+        self.assertEqual(choose_backfill(jobs, configs, {}, set(), 3, {"sh-cg-intention": 4}), (history[0], True))
+        self.assertEqual(choose_backfill(jobs, configs, {}, {"zj-cg-intention"}, 3, {}), (history[1], True))
 
     def test_repost_package_correction_and_deadline(self):
         with connection() as db:

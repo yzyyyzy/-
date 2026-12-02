@@ -57,9 +57,128 @@ function next() {
 
 
 class FujianTableBrowserTests(unittest.TestCase):
+    def test_handoff_positions_target_and_confirms_only_a_fresh_manual_result(self):
+        channels = {c["id"]: c for source in read_sources() if source["id"] == "fj-cg"
+                    for c in source["channels"]}
+
+        async def run():
+            async with async_playwright() as playwright:
+                try:
+                    browser = await playwright.chromium.launch()
+                except PlaywrightError as exc:
+                    if "Executable doesn't exist" in str(exc):
+                        self.skipTest("Playwright Chromium is unavailable")
+                    raise
+                context = await browser.new_context()
+                try:
+                    html = LIST_HTML.replace("FIXTURE_DATE", storage.now().date().isoformat())
+                    html = html.replace("</ul>", """<li class="el-menu-item" onclick="select(this)">更正公告</li>
+                        <li class="el-menu-item" onclick="select(this)">采购意向公开</li></ul>""", 1)
+                    html = html.replace('onclick="render(1)">查询', 'onclick="query()">查询')
+                    html += """<script>
+                    let response = 'stale';
+                    document.querySelector('#verifycode').addEventListener('keydown', event => {
+                      if (event.key === 'Enter') { event.preventDefault(); query(); }
+                    });
+                    function select(node) {
+                      document.querySelector('.el-menu-item.is-active').classList.remove('is-active');
+                      node.classList.add('is-active');
+                    }
+                    function query() {
+                      const empty = document.querySelector('.el-table__empty-text');
+                      if (response === 'wrong') {
+                        empty.hidden = false; empty.innerText = '验证码错误'; return;
+                      }
+                      if (response === 'empty') {
+                        document.querySelector('tbody').innerHTML = '';
+                        empty.hidden = false; empty.innerText = '暂无数据'; return;
+                      }
+                      empty.hidden = true;
+                      if (response === 'fresh') render(1);
+                    }
+                    </script>"""
+                    await context.route("**/*", lambda route: route.fulfill(
+                        content_type="text/html; charset=utf-8", body=html))
+                    page = await context.new_page()
+                    session = fujian_session.FujianSession(channels)
+                    session.context, session.page = context, page
+
+                    for key, answer in (("fj-cg-notice", "fresh"), ("fj-cg-correction", "fresh"),
+                                        ("fj-cg-intention", "empty")):
+                        channel = channels[key]
+                        direct = key == "fj-cg-notice"
+                        if key != "fj-cg-intention":
+                            await page.goto(channel["url"])
+                        else:
+                            await page.close()
+                            page = None
+                        with storage.connection() as db:
+                            verify_id = fujian_session.record_challenge(db, key, channels)
+                        if not direct:
+                            await session.open_verification(verify_id)
+                        page = session.page
+                        menu = channel["actions"][0]["text"]
+                        self.assertEqual(await page.locator(".el-menu-item.is-active").inner_text(), menu)
+
+                        await page.evaluate("""render(1);
+                            const empty = document.querySelector('.el-table__empty-text');
+                            empty.hidden = false; empty.innerText = '请完成上方验证码操作'""")
+                        await session.observe()
+                        await page.get_by_role("button", name="查询").click()
+                        await session.observe()
+                        with storage.connection() as db:
+                            self.assertIsNotNone(session.active(db))
+                        if answer == "fresh":
+                            await page.evaluate("response = 'wrong'")
+                            await page.locator("#verifycode").press_sequentially("1234")
+                            await page.get_by_role("button", name="查询").click()
+                            await session.observe()
+                            with storage.connection() as db:
+                                self.assertIsNotNone(session.active(db))
+                        await page.evaluate("(value) => response = value", answer)
+                        await page.locator("#verifycode").fill("")
+                        await page.locator("#verifycode").press_sequentially("5678")
+                        if direct:
+                            await page.locator("#verifycode").press("Enter")
+                        else:
+                            await page.get_by_role("button", name="查询").click()
+                        await session.observe()
+                        await session.observe()
+                        with storage.connection() as db:
+                            self.assertIsNone(session.active(db), key)
+                            if direct:
+                                self.assertIsNone(db.execute("""SELECT opened_at FROM source_verifications
+                                    WHERE id=?""", (verify_id,)).fetchone()[0])
+                            self.assertEqual(db.execute("""SELECT count(*) FROM source_verification_confirmations
+                                WHERE verification_id=?""", (verify_id,)).fetchone()[0], 1)
+                            self.assertTrue(db.execute("""SELECT submitted_at FROM source_verification_manual_evidence
+                                WHERE verification_id=?""", (verify_id,)).fetchone()[0])
+                            fujian_session.latest_checked(db, key)
+
+                    key = "fj-cg-correction"
+                    await page.evaluate("""const modal = document.createElement('div');
+                        modal.innerHTML = '<input placeholder="请输入验证码">'; document.body.append(modal)""")
+                    with storage.connection() as db:
+                        verify_id = fujian_session.record_challenge(db, key, channels)
+                    with self.assertRaisesRegex(fujian_session.VerificationChanged, "弹窗阻止定位"):
+                        await session.open_verification(verify_id)
+                    del channels[key]
+                    with self.assertRaises(fujian_session.VerificationChanged):
+                        await session.open_verification(verify_id)
+                    with storage.connection() as db:
+                        self.assertIsNone(db.execute("""SELECT opened_at FROM source_verifications
+                            WHERE id=?""", (verify_id,)).fetchone()[0])
+                finally:
+                    await browser.close()
+
+        with tempfile.TemporaryDirectory() as temp, patch.object(storage, "DB", Path(temp) / "test.db"):
+            storage.initialize()
+            with patch.dict(os.environ, {"PLAYWRIGHT_BROWSERS_PATH": str(storage.ROOT / ".browser")}):
+                asyncio.run(run())
+
     def test_manual_verification_and_row_click_pagination(self):
         source = next(source for source in read_sources() if source["id"] == "fj-cg")
-        key, channel = "fj-cg:0", source["channels"][0]
+        key, channel = "fj-cg-notice", source["channels"][0]
         now = storage.now()
         html = LIST_HTML.replace("FIXTURE_DATE", now.date().isoformat())
 
@@ -92,6 +211,8 @@ class FujianTableBrowserTests(unittest.TestCase):
                         await session.observe()
                         with storage.connection() as db:
                             self.assertIsNone(fujian_session.active_verification(db))
+                            self.assertEqual(db.execute(
+                                "SELECT count(*) FROM source_verification_confirmations").fetchone()[0], 0)
                         cursor = dict(confirmed_page=5, anchors=["old anchor"])
                         await page.evaluate("mode = 'partial'")
                         rows, incomplete = await scan_list(fetcher, channel, now - timedelta(hours=1),
