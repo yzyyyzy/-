@@ -13,6 +13,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
+import dated_scan
+import fujian_session
 from collector import Fetcher, check_attachments, detail_body, needs_attachment_check, read_sources, scan_list, shanghai_notice_path
 from notice_fields import merge_attachment
 from storage import ROOT, connection, encode, ingest, initialize, now, reminders, review_fujian_link, stamp
@@ -71,10 +73,13 @@ def source_list():
 
 
 def states():
+    channels = list(source_list())
     with connection() as db:
+        db.execute("BEGIN")
         saved = {row["id"]: json.loads(row["data"]) for row in db.execute("SELECT * FROM channels")}
         counts = {row["channel"]: row for row in db.execute(
             """SELECT channel,count(*) total,sum(attempts>0) failures,sum(priority=1) history,
+               sum(priority=0) live,sum(priority=2) review,
                min(CASE WHEN priority=0 THEN first_found END) oldest_live
                FROM detail_jobs GROUP BY channel""")}
         backfills = {row["channel"]: row for row in db.execute(
@@ -82,17 +87,28 @@ def states():
                sum(coalesce(error,'') NOT IN ('','最新列表已入队，剩余范围待补采')) retrying,
                min(CASE WHEN silent=0 OR json_extract(cursor,'$.live_window')=1 THEN lower_bound END) oldest_live_gap
                FROM backfill_jobs GROUP BY channel""")}
+        dated = {key: dated_scan.status(db, key, channel) for key, _, channel in channels
+                 if dated_scan.enabled(key, channel)}
+        verification = (fujian_session.verification_status(db, channels, "飞书" in targets(settings()))
+                        if any(source["id"] == fujian_session.SOURCE and source.get("manual_verification")
+                               for _, source, _ in channels) else None)
+    live_gaps = {key: dated[key][1] if key in dated else row["oldest_live_gap"] for key, row in backfills.items()}
     return [dict(id=key, source=source["name"], name=channel["name"], url=channel["url"], enabled=source.get("enabled", True),
                  kind=channel.get("kind", "自动识别"), pending_details=counts[key]["total"] if key in counts else 0,
                  detail_failures=counts[key]["failures"] if key in counts else 0,
                  pending_history=counts[key]["history"] if key in counts else 0,
+                 pending_live=counts[key]["live"] if key in counts else 0,
+                 pending_review=counts[key]["review"] if key in counts else 0,
                  backfill_blocked=bool(key in backfills and key in counts and counts[key]["history"] >= HISTORY_LIMIT),
                  oldest_live_detail=counts[key]["oldest_live"] if key in counts else None,
-                 coverage_through=min(saved[key]["last_complete_scan"], backfills[key]["oldest_live_gap"])
-                 if saved.get(key, {}).get("last_complete_scan") and key in backfills and backfills[key]["oldest_live_gap"]
+                 coverage_through=min(datetime.fromisoformat(saved[key]["last_complete_scan"]),
+                                      datetime.fromisoformat(live_gaps[key])).isoformat()
+                 if saved.get(key, {}).get("last_complete_scan") and live_gaps.get(key)
                  else saved.get(key, {}).get("last_complete_scan"),
-                 backfill=dict(backfills[key]) if key in backfills else None, **saved.get(key, {}))
-            for key, source, channel in source_list()]
+                 backfill=dict(backfills[key]) if key in backfills else None, **saved.get(key, {}),
+                 **(dated[key][0] if key in dated else {}),
+                 **({"verification": verification} if source["id"] == fujian_session.SOURCE else {}))
+            for key, source, channel in channels]
 
 
 def state_save(key, state):
@@ -195,6 +211,8 @@ def same_release(row, previous):
 
 
 async def capture(fetcher, key, source, channel, state, config):
+    if dated_scan.enabled(key, channel):
+        return await capture_dated(fetcher, key, source, channel, state)
     started = now()
     at = stamp(started)
     baseline = state.get("baseline", at)
@@ -234,6 +252,8 @@ async def capture(fetcher, key, source, channel, state, config):
         seen.update(row["url"] for row in fresh)
 
     complete = False
+    session = getattr(fetcher, "fujian_session", None)
+    needs_verification = False
     try:
         rows, incomplete = await scan_list(fetcher, channel, cutoff, page_limit=2, cursor=cursor, on_page=discovered)
         if not rows and not cursor.get("recognized"):
@@ -248,10 +268,15 @@ async def capture(fetcher, key, source, channel, state, config):
             status.update(last_target_scan=at, target_status="发现目标地区公告" if rows else "暂无目标地区公告")
             if not rows:
                 status["status"] = status["target_status"]
+    except fujian_session.FujianCaptchaRequired as exc:
+        needs_verification = True
+        status.update(status="待人工验证", error=str(exc), error_type="captcha", count=len(seen))
     except Exception as exc:
         status.update(status="部分可用" if cursor.get("recognized") or seen else "不可用",
                       error=str(exc)[:320], count=len(seen))
-    if status["error"] and (cursor.get("blocked") or not status.get("history_initialized")):
+    if needs_verification:
+        delay = 60
+    elif status["error"] and (cursor.get("blocked") or not status.get("history_initialized")):
         failures = state.get("failures", 0) + 1
         category = failure_type(status["error"])
         status.update(error_type=category, failures=failures)
@@ -266,6 +291,14 @@ async def capture(fetcher, key, source, channel, state, config):
     status["next_at"] = stamp(max(started + timedelta(minutes=delay), now() + timedelta(seconds=15)))
     with connection() as db:
         db.execute("BEGIN IMMEDIATE")
+        if needs_verification:
+            session.challenged(db, key)
+            db.execute("""INSERT OR IGNORE INTO backfill_jobs
+                (channel,lower_bound,upper_bound,silent,cursor,next_try) VALUES(?,?,?,?,?,?)""",
+                       (*checkpoint, pristine, encode(cursor), status["next_at"]))
+        elif session and status.get("history_initialized") and (
+                not channel.get("fujian_table") or "confirmed_page" in cursor or seen):
+            fujian_session.latest_checked(db, key)
         if complete:
             db.execute("DELETE FROM backfill_jobs WHERE channel=? AND lower_bound=? AND upper_bound=?", checkpoint)
         else:
@@ -295,7 +328,121 @@ def add_backfill(db, key, lower, upper, silent):
                   VALUES(?,?,?,?,?,?)""", (key, lower, upper, silent, "{}", stamp()))
 
 
+def close_dated_window(db, job):
+    if job["silent"] and not json.loads(job["cursor"]).get("live_window"):
+        return
+    key, upper = job["channel"], job["upper_bound"]
+    row = db.execute("SELECT data FROM channels WHERE id=?", (key,)).fetchone()
+    state = json.loads(row["data"]) if row else {}
+    update = dict(last_complete_scan=max(state.get("last_complete_scan", ""), upper))
+    if upper == state.get("last_attempt") and state.get("status") == "部分可用":
+        update.update(status="正常", error="", error_type="", failures=0)
+    write_state(db, key, update)
+
+
+async def advance_dated(fetcher, key, channel, day, **options):
+    return await dated_scan.advance(fetcher, key, channel, day, enqueue=enqueue,
+                                    on_close=close_dated_window, write_state=write_state, **options)
+
+
+async def capture_dated(fetcher, key, source, channel, state):
+    started = now()
+    at = stamp(started)
+    baseline = state.get("baseline", at)
+    previous = state.get("last_list")
+    lower = stamp(datetime.fromisoformat(previous or baseline) -
+                  timedelta(minutes=20 if previous else 30))
+    with connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        write_state(db, key, dict(baseline=baseline, last_attempt=at, status="采集中"))
+        db.execute("""INSERT OR IGNORE INTO backfill_jobs(channel,lower_bound,upper_bound,silent,cursor,next_try)
+            VALUES(?,?,?,?,?,?)""", (key, lower, at, "baseline" not in state, encode(dict(live_window=True)),
+                                     stamp(started + timedelta(minutes=3))))
+        job = db.execute("""SELECT * FROM backfill_jobs WHERE channel=? AND lower_bound=? AND upper_bound=?""",
+                         (key, lower, at)).fetchone()
+    identity = dated_scan.job_identity(job)
+    dated_scan.LIVE_JOBS.add(identity)
+    count = 0
+    recognized = False
+    error = ""
+    retry = ""
+    budget = 2
+    try:
+        for day in reversed(list(dated_scan.days(job))):
+            through = min(datetime.fromisoformat(at), dated_scan.day_end(day))
+            result, error, retry = await advance_dated(
+                fetcher, key, channel, day, live_job=identity, refresh=True, through=through)
+            budget -= 1
+            if error:
+                break
+            page, found = result
+            count += found
+            recognized = True
+            with connection() as db:
+                if not state.get("history_initialized"):
+                    history_from = stamp(datetime.fromisoformat(baseline) - timedelta(days=7))
+                    add_backfill(db, key, history_from, baseline, True)
+                    write_state(db, key, dict(history_initialized=True))
+                    state = dict(state, history_initialized=True)
+                still_pending = db.execute("""SELECT 1 FROM dated_job_days
+                    WHERE job_id=? AND day=? AND fingerprint=? AND covered_until>=?""",
+                    (job["id"], day.isoformat(), dated_scan.fingerprint(channel), dated_scan.format_bound(through))
+                ).fetchone() is None and db.execute("""SELECT 1 FROM backfill_jobs
+                    WHERE id=? AND channel=? AND lower_bound=? AND upper_bound=?""", identity).fetchone()
+            if budget and page < 2 and still_pending and day.isoformat() == at[:10]:
+                result, error, retry = await advance_dated(
+                    fetcher, key, channel, day, live_job=identity, through=through)
+                budget -= 1
+                if result:
+                    count += result[1]
+            if not budget or error:
+                break
+    finally:
+        dated_scan.LIVE_JOBS.discard(identity)
+    delay = 15 if source.get("supplement") else 5
+    failures = state.get("failures", 0) + 1 if error else 0
+    category = failure_type(error) if error else ""
+    if error and not recognized:
+        delay = 60 if category in ("captcha", "certificate") else min(2 ** min(failures - 1, 6), 60)
+    with connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        pending = db.execute("""SELECT 1 FROM backfill_jobs
+            WHERE id=? AND channel=? AND lower_bound=? AND upper_bound=?""", identity).fetchone()
+        status = "部分可用" if pending and recognized else "不可用" if pending else "正常"
+        if status == "不可用" and category in ("captcha", "certificate"):
+            status = "覆盖缺口"
+        if pending:
+            db.execute("""UPDATE backfill_jobs SET next_try=?,error=?
+                WHERE id=? AND channel=? AND lower_bound=? AND upper_bound=?""", (retry or stamp(), error, *identity))
+        write_state(db, key, dict(count=count, status=status,
+                                 error=error or ("最新列表已入队，剩余范围待补采" if pending else ""),
+                                 error_type=category, failures=failures,
+                                 next_at=stamp(max(started + timedelta(minutes=delay), now() + timedelta(seconds=15)))))
+    LOG.info("%s %s %s (%s)", source["name"], channel["name"], status, count)
+
+
+async def backfill_dated(fetcher, job, channel):
+    key = job["channel"]
+    identity = dated_scan.job_identity(job)
+    with connection() as db:
+        current = db.execute("""SELECT * FROM backfill_jobs
+            WHERE id=? AND channel=? AND lower_bound=? AND upper_bound=?""", identity).fetchone()
+        if current is None:
+            return
+        gap = dated_scan.first_uncovered(current, dated_scan.job_progress(
+            db, job["id"], dated_scan.fingerprint(channel)))
+    if not gap:
+        return
+    _, error, retry = await advance_dated(fetcher, key, channel, gap[0].date(), through=gap[1])
+    with connection() as db:
+        db.execute("""UPDATE backfill_jobs SET next_try=?,error=?
+            WHERE id=? AND channel=? AND lower_bound=? AND upper_bound=?""",
+                   (retry or stamp(now() + timedelta(seconds=20)), error, *identity))
+
+
 async def backfill_step(fetcher, job, channel):
+    if dated_scan.enabled(job["channel"], channel):
+        return await backfill_dated(fetcher, job, channel)
     cursor = json.loads(job["cursor"])
     cursor.pop("blocked", None)
     failures = cursor.pop("failures", 0)
@@ -317,16 +464,23 @@ async def backfill_step(fetcher, job, channel):
                        (encode(cursor), *interval))
             write_state(db, job["channel"], dict(last_backfill_list=stamp()))
 
+    needs_verification = False
     try:
         rows, incomplete = await scan_list(fetcher, channel, lower, page_limit=1, cursor=cursor, until=upper,
                                            on_page=discovered)
         if not rows and not cursor.get("recognized") and not cursor.get("blocked"):
             raise ValueError("待补范围没有可识别列表")
         error = cursor.pop("blocked", "")
+    except fujian_session.FujianCaptchaRequired as exc:
+        rows, incomplete, error = [], True, str(exc)
+        needs_verification = True
     except Exception as exc:
         rows, incomplete, error = [], True, str(exc)[:220]
     with connection() as db:
         db.execute("BEGIN IMMEDIATE")
+        if needs_verification:
+            fetcher.fujian_session.challenged(db, job["channel"])
+            write_state(db, job["channel"], dict(status="待人工验证", error=error, error_type="captcha"))
         enqueue(db, job["channel"], rows, stamp(), 1, silent=bool(job["silent"]))
         current = db.execute("SELECT lower_bound,upper_bound FROM backfill_jobs WHERE id=?", (job["id"],)).fetchone()
         if not current or tuple(current) != (job["lower_bound"], job["upper_bound"]):
@@ -455,6 +609,110 @@ async def process_attachments(fetcher, job, row, config):
             db.execute("DELETE FROM detail_jobs WHERE channel=? AND url=? AND data=?", params)
 
 
+def delivery_error(exc):
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTP {exc.response.status_code}"
+    if isinstance(exc, ValueError):
+        return str(exc)
+    return type(exc).__name__
+
+
+async def send_feishu(client, url, config, lines):
+    sent_at = str(int(now().timestamp()))
+    signature = base64.b64encode(digest(f"{sent_at}\n{config['FEISHU_SECRET']}".encode(), b"", "sha256")).decode()
+    response = await client.post(url, json={
+        "timestamp": sent_at, "sign": signature, "msg_type": "text", "content": {"text": "\n".join(lines)}})
+    response.raise_for_status()
+    payload = response.json()
+    code = payload.get("code", payload.get("StatusCode"))
+    if code != 0:
+        raise ValueError(f"飞书业务状态 {code if type(code) is int else '未知'}")
+
+
+async def send_verification_reminder(client, config, destinations, session):
+    if not session or "飞书" not in destinations:
+        return
+    with connection() as db:
+        item = fujian_session.active_verification(db)
+        if not item or item["reminder_sent_at"] or item["reminder_next_try"] > stamp():
+            return
+        info = fujian_session.verification_status(db, list(source_list()), True)
+    menu = info["menu_name"] or info["trigger_name"]
+    lines = [f"【待人工验证】福建省政府采购网 · {menu}",
+             "受阻栏目：" + "、".join(info["affected_channels"]),
+             "发现时间：" + info["detected_at"],
+             "最早待补时间：" + (info["oldest_pending"] or "暂无记录"),
+             "操作步骤（请在运行采集器的电脑上完成）",
+             "1. 打开本机后台网页（http://127.0.0.1:8765/）",
+             "2. 点击「采集状态」",
+             "3. 点击「打开验证窗口」",
+             f"4. 在官网左侧点击「{menu}」",
+             "5. 输入官网显示的验证码",
+             "6. 点击「查询」"]
+    LOG.info("发送待验证提醒：验证 %s，尝试 %s", item["id"], item["reminder_attempts"] + 1)
+    try:
+        await send_feishu(client, destinations["飞书"], config, lines)
+    except Exception as exc:
+        error = delivery_error(exc)
+    else:
+        error = None
+    with connection() as db:
+        fujian_session.reminder_result(db, item, error)
+    if error:
+        LOG.warning("待验证提醒发送失败：验证 %s，%s", item["id"], error[:120])
+    else:
+        LOG.info("待验证提醒已送达：验证 %s", item["id"])
+
+
+async def send_verification_confirmation(client, config, destinations, session):
+    if not session or "飞书" not in destinations:
+        return
+    with connection() as db:
+        item = db.execute("""SELECT c.*, v.channel, v.recovered_at
+            FROM source_verification_confirmations c JOIN source_verifications v ON v.id=c.verification_id
+            WHERE c.sent_at IS NULL AND c.next_try<=? AND v.recovered_at IS NOT NULL
+            ORDER BY c.next_try,c.verification_id LIMIT 1""", (stamp(),)).fetchone()
+    if not item:
+        return
+    channel = session.channels.get(item["channel"], {})
+    menu = channel["actions"][0]["text"] if channel.get("actions") else channel.get("name", "福建政采")
+    lines = [f"【验证成功】福建省政府采购网 · {menu}", "确认时间：" + item["recovered_at"],
+             "已确认官网返回查询结果，系统将优先检查最新公告，再继续补采。"]
+    try:
+        await send_feishu(client, destinations["飞书"], config, lines)
+    except Exception as exc:
+        delay = min(30 * 2 ** min(item["attempts"], 7), 3600)
+        with connection() as db:
+            db.execute("""UPDATE source_verification_confirmations SET attempts=attempts+1,next_try=?,error=?
+                WHERE verification_id=?""", (stamp(now() + timedelta(seconds=delay)), delivery_error(exc)[:120],
+                                             item["verification_id"]))
+    else:
+        with connection() as db:
+            db.execute("""UPDATE source_verification_confirmations SET attempts=attempts+1,sent_at=?,error=NULL
+                WHERE verification_id=?""", (stamp(), item["verification_id"]))
+
+
+async def send_verification_notifications(session):
+    async with httpx.AsyncClient(timeout=10) as client:
+        while True:
+            session.notification_ready.clear()
+            try:
+                config = settings()
+                destinations = targets(config)
+            except Exception:
+                LOG.exception("读取验证通知配置失败")
+            else:
+                for send in (send_verification_reminder, send_verification_confirmation):
+                    try:
+                        await send(client, config, destinations, session)
+                    except Exception:
+                        LOG.exception("验证通知检查失败：%s", send.__name__)
+            try:
+                await asyncio.wait_for(session.notification_ready.wait(), timeout=5)
+            except TimeoutError:
+                pass
+
+
 async def send_due(config):
     destinations = targets(config)
     with connection() as db:
@@ -489,19 +747,13 @@ async def send_due(config):
                     continue
             try:
                 if channel == "飞书":
-                    sent_at = str(int(now().timestamp()))
-                    signature = base64.b64encode(digest(f"{sent_at}\n{config['FEISHU_SECRET']}".encode(), b"", "sha256")).decode()
                     lines = [f"【{row['kind']}】{item['title']}", f"地区：{item.get('region') or '待核'}",
                              f"预算：{item.get('budget') if item.get('budget') is not None else '待核'}",
                              f"采购人：{item.get('buyer') or '待核'}", f"截止：{item.get('deadline') or '待核'}"]
                     lines.extend(f"{key}：{str(before or '待核')[:280]} → {str(after or '待核')[:280]}"
                                  for key, (before, after) in item.get("changes", {}).items())
                     lines.append(item.get("source_url") or item["url"])
-                    response = await client.post(destinations[channel], json={
-                        "timestamp": sent_at, "sign": signature, "msg_type": "text", "content": {"text": "\n".join(lines)}})
-                    response.raise_for_status()
-                    if response.json().get("code", response.json().get("StatusCode")) != 0:
-                        raise ValueError(f"飞书业务状态 {response.json().get('code', '未知')}")
+                    await send_feishu(client, destinations[channel], config, lines)
                 else:
                     body = encode(dict(id=row["event_id"], kind=row["kind"], notice=item)).encode()
                     signature = digest(config["EVENT_SECRET"].encode(), body, sha256).hex()
@@ -510,7 +762,7 @@ async def send_due(config):
                                                           "X-Event-Id": str(row["event_id"]), "X-Signature": signature})
                     response.raise_for_status()
             except Exception as exc:
-                error = f"HTTP {exc.response.status_code}" if isinstance(exc, httpx.HTTPStatusError) else (str(exc) if isinstance(exc, ValueError) else type(exc).__name__)
+                error = delivery_error(exc)
                 delay = min(30 * 2 ** min(row["attempts"], 7), 3600)
                 with connection() as db:
                     db.execute("UPDATE deliveries SET attempts=attempts+1, next_try=?, error=? WHERE event_id=? AND channel=?",
@@ -555,15 +807,23 @@ async def poll(force=False):
     await asyncio.gather(*(checked(job) for job in work))
 
 
-async def schedule():
+async def schedule(fujian=None):
     active = {}
     gate = asyncio.Semaphore(6)
     source_gates = {}
 
     async def run(key, source, channel, state):
         source_gate = source_gates.setdefault(source["id"], asyncio.Semaphore(2))
-        async with source_gate, gate, Fetcher() as fetcher:
-            await capture(fetcher, key, source, channel, state, settings())
+        if fujian and source["id"] == fujian_session.SOURCE:
+            async with fujian.lock:
+                with connection() as db:
+                    if fujian_session.active_verification(db):
+                        return
+                async with gate, Fetcher(fujian, key) as fetcher:
+                    await capture(fetcher, key, source, channel, state, settings())
+        else:
+            async with source_gate, gate, Fetcher() as fetcher:
+                await capture(fetcher, key, source, channel, state, settings())
 
     try:
         while True:
@@ -574,8 +834,14 @@ async def schedule():
                         LOG.error("栏目调度失败 %s: %s", key, exc)
             with connection() as db:
                 saved = {row["id"]: json.loads(row["data"]) for row in db.execute("SELECT * FROM channels")}
+                waiting = fujian and fujian_session.active_verification(db)
+                resume = fujian and fujian_session.pending_latest(db)
             for key, source, channel in source_list():
                 state = saved.get(key, {})
+                if fujian and source["id"] == fujian_session.SOURCE and (
+                        waiting or fujian.lock.locked() or (resume and key != resume["channel"]) or
+                        any(other.startswith(f"{fujian_session.SOURCE}:") for other in active)):
+                    continue
                 if source.get("enabled", True) and key not in active and state.get("next_at", "") <= stamp():
                     active[key] = asyncio.create_task(run(key, source, channel, state))
             await asyncio.sleep(15)
@@ -662,12 +928,44 @@ async def run_detail_job(job, source, channel, config):
         await process_detail(fetcher, job, source, channel, config)
 
 
-async def schedule_backfill():
+def choose_backfill(jobs, channels, active, live_channels, ordinary_turns, history_turns):
+    available = [job for job in jobs if job["channel"] in channels and
+                 channels[job["channel"]][0]["id"] not in active]
+    if not available:
+        return None, False
+    history = {}
+    for job in available:
+        key = job["channel"]
+        if (key not in live_channels and dated_scan.enabled(key, channels[key][1]) and job["silent"]
+                and not json.loads(job["cursor"]).get("live_window")
+                and (datetime.fromisoformat(job["upper_bound"]) -
+                     datetime.fromisoformat(job["lower_bound"])) >= timedelta(days=7)):
+            history.setdefault(key, job)
+    if history and ordinary_turns >= 3:
+        key = min(history, key=lambda channel: (history_turns.get(channel, 0), channel))
+        return history[key], True
+    first = available[0]
+    return first, history.get(first["channel"]) is first
+
+
+async def schedule_backfill(fujian=None):
     active = {}
+    ordinary_turns = 0
+    dispatches = 0
+    history_turns = {}
 
     async def run(job, channel):
-        async with Fetcher() as fetcher:
-            await backfill_step(fetcher, job, channel)
+        key = job["channel"]
+        if fujian and key.startswith(f"{fujian_session.SOURCE}:"):
+            async with fujian.lock:
+                with connection() as db:
+                    if fujian_session.active_verification(db) or fujian_session.pending_latest(db):
+                        return
+                async with Fetcher(fujian, key, refresh_listing=False) as fetcher:
+                    await backfill_step(fetcher, job, channel)
+        else:
+            async with Fetcher() as fetcher:
+                await backfill_step(fetcher, job, channel)
 
     try:
         while True:
@@ -682,14 +980,19 @@ async def schedule_backfill():
                 jobs = db.execute("""SELECT * FROM backfill_jobs WHERE next_try<=? AND
                     (SELECT count(*) FROM detail_jobs d WHERE d.channel=backfill_jobs.channel AND d.priority=1)<?
                     ORDER BY next_try,id""", (stamp(), HISTORY_LIMIT)).fetchall()
-            for job in jobs:
-                if len(active) >= 2:
+                live_channels = {row[0] for row in db.execute("SELECT DISTINCT channel FROM detail_jobs WHERE priority=0")}
+                if fujian and (fujian.lock.locked() or fujian_session.active_verification(db) or fujian_session.pending_latest(db)):
+                    channels = {key: pair for key, pair in channels.items() if pair[0]["id"] != fujian_session.SOURCE}
+            while len(active) < 2:
+                job, historical = choose_backfill(jobs, channels, active, live_channels, ordinary_turns, history_turns)
+                if job is None:
                     break
-                if job["channel"] not in channels:
-                    continue
                 source, channel = channels[job["channel"]]
-                if source["id"] not in active:
-                    active[source["id"]] = asyncio.create_task(run(job, channel))
+                dispatches += 1
+                ordinary_turns = 0 if historical else min(ordinary_turns + 1, 3)
+                if historical:
+                    history_turns[job["channel"]] = dispatches
+                active[source["id"]] = asyncio.create_task(run(job, channel))
             await asyncio.sleep(12)
     finally:
         for task in active.values():

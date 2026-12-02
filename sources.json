@@ -78,12 +78,14 @@
     "id": "fj-cg",
     "name": "福建省政府采购网",
     "region": "福建",
+    "manual_verification": true,
     "channels": [
       {
         "name": "采购公告",
         "url": "https://zfcg.czt.fujian.gov.cn/maincms-web/xmgg?channel=f582600e-065d-4f35-8966-48a33fa93863",
         "browser_list": true,
-        "selector": ".el-table__body a[href]",
+        "selector": ".el-table__body tbody tr.el-table__row",
+        "fujian_table": true,
         "next": ".btn-next:not([disabled])",
         "render": true,
         "actions": [
@@ -98,7 +100,8 @@
         "name": "采购更正",
         "url": "https://zfcg.czt.fujian.gov.cn/maincms-web/xmgg?channel=f582600e-065d-4f35-8966-48a33fa93863",
         "browser_list": true,
-        "selector": ".el-table__body a[href]",
+        "selector": ".el-table__body tbody tr.el-table__row",
+        "fujian_table": true,
         "next": ".btn-next:not([disabled])",
         "render": true,
         "actions": [
@@ -113,7 +116,8 @@
         "name": "采购意向",
         "url": "https://zfcg.czt.fujian.gov.cn/maincms-web/xmgg?channel=f582600e-065d-4f35-8966-48a33fa93863",
         "browser_list": true,
-        "selector": ".el-table__body a[href]",
+        "selector": ".el-table__body tbody tr.el-table__row",
+        "fujian_table": true,
         "next": ".btn-next:not([disabled])",
         "render": true,
         "actions": [

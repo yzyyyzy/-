@@ -87,6 +87,39 @@ def initialize(path=None):
         CREATE INDEX IF NOT EXISTS deliveries_due ON deliveries(sent,next_try);
         CREATE INDEX IF NOT EXISTS detail_jobs_due ON detail_jobs(priority,next_try);
         CREATE INDEX IF NOT EXISTS backfill_jobs_due ON backfill_jobs(next_try);
+        CREATE TABLE IF NOT EXISTS dated_list_scans(
+          channel TEXT NOT NULL, day TEXT NOT NULL, fingerprint TEXT NOT NULL,
+          generation INTEGER NOT NULL, observed_at TEXT NOT NULL, confirmed_page INTEGER NOT NULL DEFAULT 0,
+          total INTEGER NOT NULL, complete INTEGER NOT NULL DEFAULT 0,
+          last_read TEXT NOT NULL, next_try TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
+          failures INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY(channel,day,fingerprint));
+        CREATE TABLE IF NOT EXISTS dated_list_pages(
+          channel TEXT NOT NULL, day TEXT NOT NULL, fingerprint TEXT NOT NULL,
+          page INTEGER NOT NULL, records TEXT NOT NULL,
+          PRIMARY KEY(channel,day,fingerprint,page),
+          FOREIGN KEY(channel,day,fingerprint) REFERENCES dated_list_scans(channel,day,fingerprint));
+        CREATE TABLE IF NOT EXISTS dated_job_days(
+          job_id INTEGER NOT NULL REFERENCES backfill_jobs(id) ON DELETE CASCADE,
+          day TEXT NOT NULL, fingerprint TEXT NOT NULL, generation INTEGER NOT NULL,
+          applied_page INTEGER NOT NULL, covered_until TEXT,
+          PRIMARY KEY(job_id,day,fingerprint));
+        CREATE TABLE IF NOT EXISTS dated_list_coverage(
+          channel TEXT NOT NULL, day TEXT NOT NULL, fingerprint TEXT NOT NULL,
+          generation INTEGER NOT NULL, lower_bound TEXT NOT NULL, upper_bound TEXT NOT NULL,
+          confirmed_page INTEGER NOT NULL, completed_at TEXT NOT NULL, reason TEXT NOT NULL,
+          PRIMARY KEY(channel,day,fingerprint,generation,upper_bound));
+        CREATE INDEX IF NOT EXISTS dated_list_coverage_recent ON dated_list_coverage(channel,completed_at DESC);
+        CREATE TABLE IF NOT EXISTS source_verifications(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL, channel TEXT NOT NULL,
+          detected_at TEXT NOT NULL, opened_at TEXT, recovered_at TEXT, latest_checked_at TEXT,
+          reminder_next_try TEXT NOT NULL, reminder_attempts INTEGER NOT NULL DEFAULT 0,
+          reminder_sent_at TEXT, reminder_cancelled_at TEXT, reminder_error TEXT);
+        CREATE UNIQUE INDEX IF NOT EXISTS source_verifications_active
+          ON source_verifications(source) WHERE recovered_at IS NULL;
+        CREATE TABLE IF NOT EXISTS source_verification_confirmations(
+          verification_id INTEGER PRIMARY KEY REFERENCES source_verifications(id),
+          next_try TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, sent_at TEXT, error TEXT);
         """)
         db.execute("INSERT OR IGNORE INTO rules VALUES(1,?)", (encode(DEFAULT),))
 

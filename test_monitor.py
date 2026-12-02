@@ -5,15 +5,17 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 from fastapi.testclient import TestClient
 from openpyxl import load_workbook
 
 import storage
+import dated_scan
+import fujian_session
 from collector import FujianDetailUnavailable, detail, extract, fujian_detail, list_rows, lost_overlap, read_sources, recover_fujian_detail, scan_list, shanghai_notice_path
-from monitor import backfill_step, capture, enqueue, process_detail, ready_details, settings, state_save
+from monitor import backfill_step, capture, choose_backfill, enqueue, process_detail, ready_details, send_verification_reminder, settings, state_save, states
 from notice_fields import parse_fields
 from storage import TZ, connection, ingest, initialize, now, reminders, stamp
 from webapp import app
@@ -34,6 +36,233 @@ class FlowTests(unittest.TestCase):
         db.start()
         self.addCleanup(db.stop)
         initialize()
+
+    def test_fujian_challenge_preserves_checkpoint_and_prioritizes_latest_on_recovery(self):
+        source = next(source for source in read_sources() if source["id"] == "fj-cg")
+        key, channel = "fj-cg:0", source["channels"][0]
+        session = fujian_session.FujianSession({key: channel})
+        visible = dict(captcha=True, loading=False, menu="采购公告", rows=[["/old", "旧公告"]], empty=False, page=1)
+
+        class Page:
+            url = channel["url"]
+            brought_forward = 0
+
+            def is_closed(self):
+                return False
+
+            async def evaluate(self, *_):
+                return visible
+
+            async def bring_to_front(self):
+                self.brought_forward += 1
+
+
+        session.page = Page()
+        fetcher = type("Fetcher", (), {"fujian_session": session})()
+        started = now() - timedelta(days=1)
+        checkpoint = dict(confirmed_page=2, page=3, anchors=["原页面锚点"], recognized=True)
+        with connection() as db:
+            db.execute("""INSERT INTO backfill_jobs(channel,lower_bound,upper_bound,silent,cursor,next_try)
+                VALUES(?,?,?,?,?,?)""", (key, stamp(started), stamp(), 1, storage.encode(checkpoint), stamp()))
+            job = db.execute("SELECT * FROM backfill_jobs").fetchone()
+
+        async def run():
+            with patch("monitor.scan_list", side_effect=fujian_session.FujianCaptchaRequired):
+                await backfill_step(fetcher, job, channel)
+            with connection() as db:
+                incident = fujian_session.active_verification(db)
+                updated = db.execute("SELECT cursor,silent FROM backfill_jobs").fetchone()
+                self.assertEqual(json.loads(updated["cursor"])["anchors"], checkpoint["anchors"])
+                self.assertEqual(updated["silent"], 1)
+                self.assertEqual(fujian_session.record_challenge(db, "fj-cg:1"), incident["id"])
+            await session.open_verification(incident["id"])
+            await session.open_verification(incident["id"])
+            self.assertEqual(session.page.brought_forward, 2)
+            await session.observe()
+            visible.update(captcha=False, menu="全部", empty=False)
+            with patch.object(session, "select_menu", new_callable=AsyncMock) as switch_menu:
+                await session.observe()
+                switch_menu.assert_not_awaited()
+            with connection() as db:
+                self.assertIsNotNone(fujian_session.active_verification(db))
+            visible.update(menu="采购公告", rows=[], empty=False)
+            await session.observe()
+            with connection() as db:
+                self.assertIsNotNone(fujian_session.active_verification(db))
+            visible.update(empty=True)
+            await session.observe()
+            with patch.object(session, "wait_view", new_callable=AsyncMock) as wait_view:
+                same_page, verified = await session.prepare(key, channel, refresh=True)
+                self.assertIs(same_page, session.page)
+                self.assertEqual(verified, visible)
+                wait_view.assert_not_awaited()
+            with connection() as db:
+                self.assertIsNone(fujian_session.active_verification(db))
+                self.assertEqual(fujian_session.pending_latest(db)["channel"], key)
+                self.assertEqual(db.execute("SELECT verification_id FROM source_verification_confirmations").fetchone()[0],
+                                 incident["id"])
+                self.assertEqual(db.execute("SELECT count(*) FROM backfill_jobs").fetchone()[0], 1)
+                self.assertIsNotNone(db.execute("SELECT reminder_cancelled_at FROM source_verifications").fetchone()[0])
+                db.execute("UPDATE source_verifications SET reminder_sent_at=? WHERE id=?", (stamp(), incident["id"]))
+                self.assertEqual(fujian_session.record_challenge(db, key), incident["id"])
+                self.assertIsNotNone(fujian_session.active_verification(db)["reminder_sent_at"])
+            await session.observe()
+            with self.assertRaises(fujian_session.VerificationChanged):
+                await session.open_verification(incident["id"])
+            self.assertEqual(next(row for row in states() if row["id"] == key)["verification"]["state"], "已恢复采集")
+
+            async def empty_scan(*_, cursor, on_page, **__):
+                cursor.update(recognized=True, confirmed_page=0)
+                on_page([])
+                return [], False
+
+            with patch("monitor.scan_list", side_effect=empty_scan):
+                await capture(fetcher, key, source, channel, dict(baseline=stamp(started), history_initialized=True), {})
+            with connection() as db:
+                self.assertIsNone(fujian_session.pending_latest(db))
+                self.assertEqual(db.execute("SELECT silent FROM backfill_jobs").fetchone()[0], 1)
+                self.assertGreater(fujian_session.record_challenge(db, key), incident["id"])
+
+        asyncio.run(run())
+
+    def test_fujian_reminder_retries_without_an_open_browser(self):
+        key = "fj-cg:0"
+        with connection() as db:
+            first_id = fujian_session.record_challenge(db, key)
+        config = {"FEISHU_SECRET": "fixture-secret"}
+        destinations = {"飞书": "https://example.test/feishu", "Webhook": "https://example.test/other"}
+        session = fujian_session.FujianSession({})
+        requests = []
+
+        def respond(request):
+            self.assertEqual(str(request.url), destinations["飞书"])
+            requests.append(json.loads(request.content))
+            return httpx.Response(503 if len(requests) == 1 else 200, json={"code": 0})
+
+        async def run():
+            async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+                await send_verification_reminder(client, config, destinations, session)
+                await send_verification_reminder(client, config, destinations, session)
+                self.assertEqual(len(requests), 1)
+                with connection() as db:
+                    self.assertEqual(fujian_session.active_verification(db)["reminder_error"], "HTTP 503")
+                    db.execute("UPDATE source_verifications SET reminder_next_try=? WHERE id=?", (stamp(), first_id))
+                await send_verification_reminder(client, config, destinations, session)
+                await send_verification_reminder(client, config, destinations, session)
+
+        asyncio.run(run())
+        self.assertEqual(len(requests), 2)
+        self.assertIn("【待人工验证】福建省政府采购网 · 采购公告", requests[1]["content"]["text"])
+        self.assertEqual(requests[1]["content"]["text"].splitlines()[-6:], [
+            "1. 打开本机后台网页（http://127.0.0.1:8765/）",
+            "2. 点击「采集状态」",
+            "3. 点击「打开验证窗口」",
+            "4. 在官网左侧点击「采购公告」",
+            "5. 输入官网显示的验证码",
+            "6. 点击「查询」",
+        ])
+        self.assertNotIn(config["FEISHU_SECRET"], json.dumps(requests[1]))
+        with connection() as db:
+            self.assertEqual(fujian_session.active_verification(db)["reminder_attempts"], 2)
+            self.assertIsNotNone(fujian_session.active_verification(db)["reminder_sent_at"])
+            self.assertEqual(db.execute("SELECT count(*) FROM events").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM deliveries").fetchone()[0], 0)
+
+    def test_fujian_reminder_names_the_triggering_menu(self):
+        async def run():
+            session = fujian_session.FujianSession({})
+            with patch("monitor.send_feishu", new_callable=AsyncMock) as sender:
+                for index, menu in enumerate(("采购公告", "更正公告", "采购意向公开")):
+                    with connection() as db:
+                        db.execute("UPDATE source_verifications SET recovered_at=?,latest_checked_at=?", (stamp(), stamp()))
+                        fujian_session.record_challenge(db, f"fj-cg:{index}")
+                    await send_verification_reminder(None, {}, {"飞书": "https://example.test/"}, session)
+                    lines = sender.await_args.args[-1]
+                    self.assertEqual(lines[0], f"【待人工验证】福建省政府采购网 · {menu}")
+                    self.assertIn(f"4. 在官网左侧点击「{menu}」", lines)
+
+        asyncio.run(run())
+
+    def test_fujian_notification_wakes_while_browser_is_busy(self):
+        from monitor import send_verification_notifications
+
+        async def run():
+            session = fujian_session.FujianSession({})
+            sent = asyncio.Event()
+            async def send(*args):
+                sent.set()
+
+            with (patch("monitor.settings", return_value={}),
+                  patch("monitor.targets", return_value={"飞书": "https://example.test/"}),
+                  patch("monitor.send_feishu", side_effect=send) as sender):
+                async with session.lock:
+                    task = asyncio.create_task(send_verification_notifications(session))
+                    try:
+                        await asyncio.sleep(0)
+                        with connection() as db:
+                            session.challenged(db, "fj-cg:0")
+                        await asyncio.wait_for(sent.wait(), timeout=2)
+                        with connection() as db:
+                            db.execute("UPDATE source_verifications SET recovered_at=?,reminder_sent_at=NULL",
+                                       (stamp(),))
+                        await send_verification_reminder(None, {}, {"飞书": "https://example.test/"}, session)
+                        self.assertEqual(sender.await_count, 1)
+                    finally:
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+
+        asyncio.run(run())
+
+    def test_fujian_confirmation_restarts_retries_and_pauses_when_reopened(self):
+        from monitor import send_verification_confirmation
+
+        source = next(s for s in read_sources() if s["id"] == "fj-cg")
+        key = "fj-cg:1"
+        with connection() as db:
+            old = fujian_session.record_challenge(db, key)
+            db.execute("UPDATE source_verifications SET recovered_at=?,latest_checked_at=? WHERE id=?",
+                       (stamp(), stamp(), old))
+            current = fujian_session.record_challenge(db, key)
+            db.execute("INSERT INTO source_verification_confirmations(verification_id,next_try) VALUES(?,?)",
+                       (current, stamp()))
+
+        async def run():
+            host = {"飞书": "https://example.test/feishu"}
+            with patch("monitor.send_feishu", new_callable=AsyncMock) as sender:
+                session = fujian_session.FujianSession({key: source["channels"][1]})
+                await send_verification_confirmation(None, {}, host, session)
+                sender.assert_not_awaited()
+                with connection() as db:
+                    db.execute("UPDATE source_verifications SET recovered_at=? WHERE id=?", (stamp(), current))
+                sender.side_effect = ValueError("fixture failure")
+                await send_verification_confirmation(None, {}, host, session)
+                await send_verification_confirmation(None, {}, host, session)
+                self.assertEqual(sender.await_count, 1)
+                with connection() as db:
+                    self.assertEqual(fujian_session.record_challenge(db, key), current)
+                    db.execute("UPDATE source_verification_confirmations SET next_try=?", (stamp(),))
+                sender.side_effect = None
+                session = fujian_session.FujianSession({key: source["channels"][1]})
+                await send_verification_confirmation(None, {}, host, session)
+                self.assertEqual(sender.await_count, 1)
+                with connection() as db:
+                    db.execute("UPDATE source_verifications SET recovered_at=? WHERE id=?", (stamp(), current))
+                await send_verification_confirmation(None, {}, host, session)
+                await send_verification_confirmation(None, {}, host, session)
+                self.assertEqual(sender.await_count, 2)
+                self.assertIn("【验证成功】福建省政府采购网 · 更正公告", sender.await_args.args[-1])
+
+        asyncio.run(run())
+
+    def test_fujian_navigation_failure_does_not_create_verification(self):
+        source = next(source for source in read_sources() if source["id"] == "fj-cg")
+        key = "fj-cg:0"
+        fetcher = type("Fetcher", (), {"fujian_session": fujian_session.FujianSession({})})()
+        with patch("monitor.scan_list", side_effect=ValueError("ERR_CONNECTION_CLOSED")):
+            asyncio.run(capture(fetcher, key, source, source["channels"][0], {}, {}))
+        with connection() as db:
+            self.assertIsNone(fujian_session.active_verification(db))
+            self.assertEqual(db.execute("SELECT count(*) FROM backfill_jobs").fetchone()[0], 1)
 
     def test_shanghai_detail_backpressure_prioritizes_one_background_slot(self):
         targeted = "sh-gg:0"
@@ -194,6 +423,10 @@ class FlowTests(unittest.TestCase):
             with connection() as db:
                 return db.execute("SELECT * FROM backfill_jobs").fetchone()
 
+        def scan():
+            with connection() as db:
+                return db.execute("SELECT * FROM dated_list_scans").fetchone()
+
         async def step(job):
             async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
                 fetcher = type("Fixture", (), {"http": client})()
@@ -207,21 +440,138 @@ class FlowTests(unittest.TestCase):
         asyncio.run(step(load_job()))
         job = load_job()
         self.assertEqual(calls, [1])
-        self.assertEqual(json.loads(job["cursor"])["confirmed_page"], 0)
+        self.assertEqual(json.loads(job["cursor"])["anchors"], ["old-browser-page"])
+        self.assertEqual(scan()["confirmed_page"], 1)
         self.assertEqual((job["lower_bound"], job["upper_bound"], job["silent"]), (stamp(lower), stamp(upper), 1))
-        asyncio.run(step(job))
+        after_anchor = now() + timedelta(minutes=1)
+        with patch("storage.now", return_value=after_anchor):
+            asyncio.run(step(job))
         self.assertIn("数据缺失", load_job()["error"])
-        self.assertEqual(json.loads(load_job()["cursor"])["confirmed_page"], 0)
+        self.assertEqual(scan()["confirmed_page"], 1)
+        with connection() as db:
+            state = json.loads(db.execute("SELECT data FROM channels WHERE id='zj-cg:0'").fetchone()[0])
+            self.assertEqual(state["last_backfill_list"], stamp(after_anchor))
+            self.assertLess(state["last_backfill_progress"]["time"], state["last_backfill_list"])
+            db.execute("UPDATE dated_list_scans SET next_try=''")
         mode = "repeat"
         asyncio.run(step(load_job()))
-        self.assertIn("重复", load_job()["error"])
+        self.assertIn("总数变化", load_job()["error"])
+        self.assertEqual(scan()["confirmed_page"], 0)
+        with connection() as db:
+            db.execute("UPDATE dated_list_scans SET next_try=''")
         mode = "valid"
         asyncio.run(step(load_job()))
-        self.assertEqual(calls, [1, 1, 2, 1, 2, 1, 2])
+        asyncio.run(step(load_job()))
+        self.assertEqual(calls, [1, 1, 2, 1, 2, 1, 1, 2, 1])
         self.assertIsNone(load_job())
         with connection() as db:
             self.assertEqual(db.execute("SELECT count(*),sum(json_extract(data,'$.silent')) FROM detail_jobs").fetchone()[:],
                              (17, 17))
+
+    def test_shared_date_pages_keep_window_semantics_and_cross_midnight(self):
+        source = next(source for source in read_sources() if source["id"] == "zj-cg")
+        channel = source["channels"][0]
+        midnight = datetime(2026, 11, 28, tzinfo=TZ)
+        requests = []
+        records = [
+            dict(articleId="history", title="消防采购公告", publishDate=int((midnight + timedelta(minutes=2)).timestamp()*1000)),
+            dict(articleId="both", title="消防采购公告", publishDate=int((midnight + timedelta(minutes=10)).timestamp()*1000)),
+        ]
+
+        def respond(request):
+            query = json.loads(request.content)
+            day = query["publishDateBegin"]
+            self.assertEqual(day, query["publishDateEnd"])
+            requests.append((day, query["pageNo"]))
+            rows = records if day == "2026-11-28" else []
+            return httpx.Response(200, json=dict(success=True, result=dict(data=dict(total=len(rows), data=rows))))
+
+        with connection() as db:
+            db.executemany("""INSERT INTO backfill_jobs(channel,lower_bound,upper_bound,silent,cursor,next_try)
+                VALUES('zj-cg:0',?,?,?,'{}',?)""", [
+                (stamp(midnight - timedelta(minutes=10)), stamp(midnight + timedelta(minutes=10)), 1, stamp()),
+                (stamp(midnight + timedelta(minutes=8)), stamp(midnight + timedelta(minutes=20)), 0, stamp()),
+            ])
+            history, live = db.execute("SELECT * FROM backfill_jobs ORDER BY id").fetchall()
+
+        async def run():
+            async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+                fetcher = type("Fixture", (), {"http": client})()
+                await backfill_step(fetcher, live, channel)
+                with connection() as db:
+                    self.assertEqual([row[0] for row in db.execute("SELECT id FROM backfill_jobs")], [history["id"]])
+                    self.assertEqual({json.loads(row["data"])["silent"] for row in db.execute("SELECT * FROM detail_jobs")},
+                                     {True, False})
+                await backfill_step(fetcher, history, channel)
+
+        asyncio.run(run())
+        self.assertEqual(requests, [("2026-11-28", 1), ("2026-11-27", 1)])
+        with connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM backfill_jobs").fetchone()[0], 0)
+            self.assertEqual([r[0] for r in db.execute("SELECT reason FROM dated_list_coverage ORDER BY day")],
+                             ["empty", "last_page"])
+            self.assertEqual(db.execute("SELECT count(*) FROM events").fetchone()[0], 0)
+
+    def test_live_date_head_change_and_atomic_page_delivery(self):
+        source = next(source for source in read_sources() if source["id"] == "sh-cg")
+        channel = source["channels"][0]
+        started = datetime(2026, 12, 2, 9, 20, tzinfo=TZ)
+        published = started - timedelta(minutes=1)
+        articles = ["a"]
+        queries = []
+
+        def respond(request):
+            queries.append(json.loads(request.content)["pageNo"])
+            rows = [dict(articleId=article, title="消防采购公告", publishDate=int(published.timestamp()*1000))
+                    for article in articles]
+            return httpx.Response(200, json=dict(success=True, result=dict(data=dict(total=len(rows), data=rows))))
+
+        async def capture_window(client, at, before):
+            fetcher = type("Fixture", (), {"http": client})()
+            state = dict(baseline=stamp(started - timedelta(days=1)), last_list=stamp(before),
+                         history_initialized=True)
+            with (patch("monitor.now", return_value=at), patch("dated_scan.now", return_value=at),
+                  patch("storage.now", return_value=at)):
+                await capture(fetcher, "sh-cg:0", source, channel, state, {})
+
+        async def run():
+            async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+                await capture_window(client, started, started - timedelta(minutes=5))
+                articles.insert(0, "new")
+                with patch("monitor.enqueue", side_effect=RuntimeError("injected detail failure")):
+                    await capture_window(client, started + timedelta(minutes=5), started)
+                with connection() as db:
+                    scan = db.execute("SELECT * FROM dated_list_scans").fetchone()
+                    self.assertEqual((scan["generation"], scan["total"]), (1, 1))
+                    self.assertEqual(db.execute("SELECT count(*) FROM dated_list_coverage").fetchone()[0], 1)
+                    self.assertEqual(db.execute("SELECT count(*) FROM backfill_jobs").fetchone()[0], 1)
+                await capture_window(client, started + timedelta(minutes=10), started)
+
+        asyncio.run(run())
+        self.assertEqual(queries, [1, 1, 1])
+        with connection() as db:
+            scan = db.execute("SELECT * FROM dated_list_scans").fetchone()
+            self.assertEqual((scan["generation"], scan["total"]), (2, 2))
+            self.assertEqual(db.execute("SELECT count(*) FROM backfill_jobs").fetchone()[0], 0)
+            self.assertEqual([row[0] for row in db.execute("SELECT priority FROM detail_jobs")], [0, 0])
+            last = db.execute("SELECT upper_bound FROM dated_list_coverage WHERE generation=2").fetchone()[0]
+            self.assertEqual(last, dated_scan.format_bound(started + timedelta(minutes=10)))
+
+    def test_first_week_backfill_gets_a_turn_under_low_latest_pressure(self):
+        configs = {f"{source['id']}:{index}": (source, channel)
+                   for source in read_sources() for index, channel in enumerate(source["channels"])}
+        finish = datetime(2026, 12, 1, 10, tzinfo=TZ)
+        new, *history = [dict(channel=key, silent=silent, cursor="{}", upper_bound=stamp(finish),
+                              lower_bound=stamp(finish - duration))
+                         for key, silent, duration in [
+                             ("zj-cg:0", 0, timedelta(minutes=25)),
+                             ("zj-cg:1", 1, timedelta(days=7)),
+                             ("sh-cg:1", 1, timedelta(days=7)),
+                         ]]
+        jobs = [new, *history]
+        self.assertEqual(choose_backfill(jobs, configs, {}, set(), 2, {}), (new, False))
+        self.assertEqual(choose_backfill(jobs, configs, {}, set(), 3, {"sh-cg:1": 4}), (history[0], True))
+        self.assertEqual(choose_backfill(jobs, configs, {}, {"zj-cg:1"}, 3, {}), (history[1], True))
 
     def test_repost_package_correction_and_deadline(self):
         with connection() as db:

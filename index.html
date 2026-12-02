@@ -185,15 +185,31 @@ async function loadSources(){
   const data=await api('sources');
   $('source-table').innerHTML=table(['来源 / 栏目','采集状态','最近读取列表','连续扫描至','详情最近入库','待补与失败'],data.map(x=>[
     e(x.source)+'<br>'+link(x.url,x.name),
-    '<span class="badge '+(['不可用','部分可用','覆盖缺口'].includes(x.status)?'bad':'')+'">'+e(x.enabled?x.status||'待采集':'暂未启用')+'</span>',
+    '<span class="badge '+(x.verification?.active||['不可用','部分可用','覆盖缺口'].includes(x.status)?'bad':'')+'">'+
+      e(x.enabled?(x.verification?.active?x.verification.state:x.status||'待采集'):'暂未启用')+'</span>'+
+      (x.enabled&&x.verification?.active&&x.id===x.verification.trigger_channel?
+        '<br><button data-open-verification="'+e(x.verification.id)+'">打开验证窗口</button>':''),
     x.last_list ? date(x.last_list) : '—',x.coverage_through ? date(x.coverage_through) : '—',
     x.last_ingest ? date(x.last_ingest) : '—',
-    e([x.error,x.pending_details?'待处理详情 '+x.pending_details+' 条':'',x.detail_failures?'重试 '+x.detail_failures+' 条':'',
+    [x.error,
+      x.verification&&x.id===x.verification.trigger_channel ?
+        (x.verification.active?'受阻栏目 '+x.verification.affected_channels.join('、')+
+          (x.verification.oldest_pending?' · 最早待补 '+date(x.verification.oldest_pending):''):
+          '已恢复采集 '+date(x.verification.recovered_at))+' · 飞书 '+x.verification.reminder:'',
+      x.verification?.active&&x.id===x.verification.trigger_channel&&x.verification.menu_name?
+        '请先在官网选择「'+x.verification.menu_name+'」，再输入验证码并点击查询':'',
+      x.pending_details?'详情待处理 · 最新 '+x.pending_live+' · 历史 '+x.pending_history+' · 后台复核 '+x.pending_review:'',
+      x.detail_failures?'详情失败待重试 '+x.detail_failures+' 条':'',
       x.backfill_blocked?'历史详情积压 '+x.pending_history+' 条，暂停扫历史列表':'',
       x.backfill?.retrying?'翻页或补采失败待重试 '+x.backfill.retrying+' 个范围':'',
       x.oldest_live_detail?'新公告最长已等 '+Math.max(0,Math.floor((Date.now()-Date.parse(x.oldest_live_detail))/60000))+' 分钟':'',
       x.target_status==='暂无目标地区公告'&&x.status!==x.target_status?'最近完整范围暂无目标地区公告':'',
-      x.backfill?'待补 '+x.backfill.oldest.slice(0,10)+' 至 '+x.backfill.newest.slice(0,10):'',x.backfill?.error].filter(Boolean).join(' · '))
+      x.oldest_uncovered?'最早未覆盖 '+date(x.oldest_uncovered.lower_bound)+' 至 '+date(x.oldest_uncovered.upper_bound):
+        !('oldest_uncovered' in x)&&x.backfill?'待补 '+x.backfill.oldest.slice(0,10)+' 至 '+x.backfill.newest.slice(0,10):'',
+      x.last_backfill_progress?'最近补采确认 '+x.last_backfill_progress.date+' 第 '+x.last_backfill_progress.page+' 页 · '+date(x.last_backfill_progress.time):'',
+      x.latest_list_coverage?'最近确认 '+date(x.latest_list_coverage.lower_bound)+' 至 '+date(x.latest_list_coverage.upper_bound)+
+        (x.latest_list_coverage.reason==='empty'?' · 空列表':' · 末页 '+x.latest_list_coverage.confirmed_page):'',
+      x.backfill?.error].filter(Boolean).map(e).join('<br>')
   ]),'尚未配置数据源');
 }
 async function loadDeliveries(){
@@ -277,6 +293,16 @@ $('preview').onclick=()=>run(async()=>{
     (result.items.length ? '<ul>'+result.items.map(x=>'<li>'+(x.link_review?e(x.title)+'（原文待核）':link(x.url,x.title))+'</li>').join('')+'</ul>' : '');
 });
 document.querySelectorAll('[data-refresh]').forEach(button=>button.onclick=()=>run(loaders[button.dataset.refresh]));
+$('source-table').onclick=event=>{
+  const button=event.target.closest('[data-open-verification]');
+  if(!button||button.disabled)return;
+  button.disabled=true;
+  run(async()=>{
+    try{await api('source-verifications/'+button.dataset.openVerification+'/open',{method:'POST'});}
+    finally{button.disabled=false;await loadSources();}
+  });
+};
+setInterval(()=>{if(current==='sources'&&!document.hidden)loadSources().catch(()=>{});},5000);
 run(loadNotices);
 </script>
 </body>

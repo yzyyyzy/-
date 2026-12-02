@@ -4,27 +4,41 @@ import json
 from contextlib import asynccontextmanager
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from openpyxl import Workbook
+from playwright.async_api import Error as PlaywrightError
 from pydantic import BaseModel, Field, model_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from monitor import feishu_setup_status, loop, schedule, schedule_backfill, schedule_details, send_due, settings, states, targets
+from fujian_session import FujianSession, SOURCE, VerificationChanged
+from monitor import feishu_setup_status, loop, schedule, schedule_backfill, schedule_details, send_due, send_verification_notifications, settings, source_list, states, targets
 from storage import KINDS, REGIONS, ROOT, connection, encode, initialize, matches, rule, stamp
 
 
 @asynccontextmanager
-async def lifespan(_):
+async def lifespan(app):
     initialize()
-    tasks = [asyncio.create_task(loop(action, 15)) for action in (schedule, schedule_details, schedule_backfill)]
-    tasks.append(asyncio.create_task(loop(lambda: send_due(settings()), 20)))
+    managed = {key: channel for key, source, channel in source_list()
+               if source["id"] == SOURCE and source.get("enabled", True) and source.get("manual_verification")}
+    fujian = FujianSession(managed) if managed else None
+    app.state.fujian = fujian
+    with connection() as db:
+        db.execute("UPDATE source_verifications SET opened_at=NULL WHERE source=? AND recovered_at IS NULL", (SOURCE,))
+    tasks = [asyncio.create_task(loop(action, interval)) for action, interval in (
+        (lambda: schedule(fujian), 15), (schedule_details, 15), (lambda: schedule_backfill(fujian), 15),
+        (lambda: send_due(settings()), 20))]
+    if fujian:
+        tasks.append(asyncio.create_task(loop(fujian.observe, 2)))
+        tasks.append(asyncio.create_task(send_verification_notifications(fujian)))
     try:
         yield
     finally:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        if fujian:
+            await fujian.close()
 
 
 app = FastAPI(title="消防应急标讯", lifespan=lifespan)
@@ -138,6 +152,23 @@ def deliveries():
 @app.get("/api/v1/sources")
 def sources():
     return states()
+
+
+@app.post("/api/v1/source-verifications/{verification_id}/open")
+async def open_source_verification(verification_id: int, request: Request):
+    origin = request.headers.get("origin")
+    if request.headers.get("sec-fetch-site") == "cross-site" or (
+            origin and origin != f"{request.url.scheme}://{request.url.netloc}"):
+        raise HTTPException(403, "请从本机采集状态页打开验证窗口")
+    if not request.app.state.fujian:
+        raise HTTPException(409, "福建省站人工接管未启用")
+    try:
+        await request.app.state.fujian.open_verification(verification_id)
+    except VerificationChanged as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except (OSError, TimeoutError, ValueError, PlaywrightError) as exc:
+        raise HTTPException(503, "福建省站窗口未能加载，请检查连接后重试") from exc
+    return {"opened": True}
 
 
 @app.get("/api/v1/rule")

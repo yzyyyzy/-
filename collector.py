@@ -10,6 +10,7 @@ import httpx
 from bs4 import BeautifulSoup
 from pypdf import PdfReader
 
+from fujian_session import CAPTCHA_INPUT, HOST, PAGE_STATE, FujianCaptchaRequired, require_unblocked
 from notice_fields import merge_attachment, parse_fields, text_from
 from storage import ROOT, TZ, norm, now, stamp
 
@@ -301,18 +302,25 @@ async def structured_list(fetcher, channel, cutoff, page_limit, cursor, until, o
     return list(rows.values()), True
 
 
-async def dated_procurement_page(fetcher, channel, page, cutoff, until):
+def dated_procurement_query(channel):
     seed = channel["url"]
-    page_size = 15
+    query = dict(pageSize=15, categoryCode=channel["code"])
+    if channel["adapter"] == "zj-procurement":
+        query.update(isGov=True, excludeDistrictPrefix=["90", "006011", "H0", "001111"])
+    return urljoin(seed, "/portal/category"), query
+
+
+async def dated_procurement_page(fetcher, channel, page, cutoff, until, *, with_total=False):
+    seed = channel["url"]
+    endpoint, conditions = dated_procurement_query(channel)
+    page_size = conditions["pageSize"]
     shanghai = channel.get("adapter") == "sh-procurement"
     label = "上海政采" if shanghai else "浙江政采"
-    query = dict(pageNo=page + 1, pageSize=page_size, categoryCode=channel["code"], _t=int(now().timestamp()) * 1000,
+    query = dict(conditions, pageNo=page + 1, _t=int(now().timestamp()) * 1000,
                  publishDateBegin=cutoff.astimezone(TZ).date().isoformat(),
                  publishDateEnd=until.astimezone(TZ).date().isoformat())
-    if not shanghai:
-        query.update(isGov=True, excludeDistrictPrefix=["90", "006011", "H0", "001111"])
     try:
-        response = await fetcher.http.post(urljoin(seed, "/portal/category"), json=query, headers={"Referer": seed})
+        response = await fetcher.http.post(endpoint, json=query, headers={"Referer": seed})
         response.raise_for_status()
     except httpx.HTTPError as exc:
         raise ValueError(f"{label}公开列表第 {page + 1} 页请求失败：{exc or type(exc).__name__}") from exc
@@ -346,7 +354,15 @@ async def dated_procurement_page(fetcher, channel, page, cutoff, until):
         raise ValueError(f"{label}公开列表第 {page + 1} 页数据缺失或日期范围不符") from exc
     if len({row["url"] for row in rows}) != len(rows):
         raise ValueError(f"{label}公开列表第 {page + 1} 页返回重复公告")
-    return rows, (page + 1) * page_size >= total
+    done = (page + 1) * page_size >= total
+    return (rows, done, total) if with_total else (rows, done)
+
+
+def dated_procurement_candidate(item, channel):
+    title = item["title"]
+    kind = classify(title) or channel.get("kind")
+    if kind and not EXCLUDED_LIST_TITLE.search(title):
+        return dict(item, kind=kind)
 
 
 async def xiamen_list_page(fetcher, channel, page):
@@ -377,7 +393,10 @@ async def xiamen_list_page(fetcher, channel, page):
 
 
 class Fetcher:
-    def __init__(self):
+    def __init__(self, fujian_session=None, channel_key=None, refresh_listing=True):
+        self.fujian_session = fujian_session
+        self.channel_key = channel_key
+        self.refresh_listing = refresh_listing
         self.http = httpx.AsyncClient(timeout=16, follow_redirects=True,
                                      headers={"User-Agent": "LocalTenderMonitor/1.0"})
         self.playwright = None
@@ -564,18 +583,27 @@ async def pagination_signature(page, selector, stable=False):
     return await page.locator(selector).evaluate_all(PAGE_ENTRIES, stable)
 
 
-async def wait_for_page_change(page, selector, signature, stable=False):
+async def wait_for_page_change(page, selector, signature, stable=False, fujian=False):
     await page.wait_for_function(
-        f"""([selector, old, stable]) => {{
+        f"""([selector, old, stable, fujian, input]) => {{
+          if (fujian) {{
+            const state = ({PAGE_STATE})([selector, input]);
+            if (state.captcha) return true;
+            if (state.loading) return false;
+          }}
           const nodes = [...document.querySelectorAll(selector)];
           return nodes.length && ({PAGE_ENTRIES})(nodes, stable) !== old;
         }}""",
-        arg=[selector, signature, stable], timeout=9500)
+        arg=[selector, signature, stable, fujian, CAPTCHA_INPUT], timeout=9500)
+    if fujian:
+        await require_unblocked(page, selector)
 
 
-async def advance_page(page, selector, signature, button, stable=False):
+async def advance_page(page, selector, signature, button, stable=False, fujian=False):
+    if fujian:
+        await require_unblocked(page, selector)
     await button.click(timeout=7000)
-    await wait_for_page_change(page, selector, signature, stable)
+    await wait_for_page_change(page, selector, signature, stable, fujian)
 
 
 async def numbered_page(page, channel, number):
@@ -584,7 +612,7 @@ async def numbered_page(page, channel, number):
     return button if await button.count() and await button.is_visible() else None
 
 
-async def seek_page(page, channel, number):
+async def seek_page(page, channel, number, fujian=False):
     from playwright.async_api import TimeoutError
     if number == 0:
         return True
@@ -594,20 +622,24 @@ async def seek_page(page, channel, number):
     jump = page.locator(channel.get("jump_selector", ".po-pagination__jump input, .el-pagination__jump input, .layui-laypage-skip input")).first
     if await jump.count() and await jump.is_visible():
         try:
+            if fujian:
+                await require_unblocked(page, selector)
             await jump.fill(str(number + 1), timeout=4000)
             confirm = page.locator(".layui-laypage-skip button").first
             if await confirm.count() and await confirm.is_visible():
-                await advance_page(page, selector, signature, confirm, stable)
+                await advance_page(page, selector, signature, confirm, stable, fujian)
             else:
+                if fujian:
+                    await require_unblocked(page, selector)
                 await jump.press("Enter", timeout=4000)
-                await wait_for_page_change(page, selector, signature, stable)
+                await wait_for_page_change(page, selector, signature, stable, fujian)
             return True
         except TimeoutError:
             if await pagination_signature(page, selector, stable) != signature:
                 return False
     numeric = await numbered_page(page, channel, number + 1)
     if numeric:
-        await advance_page(page, selector, signature, numeric, stable)
+        await advance_page(page, selector, signature, numeric, stable, fujian)
         return True
     for index in range(number):
         numeric = await numbered_page(page, channel, index + 2) if channel.get("pager_links") else None
@@ -615,45 +647,204 @@ async def seek_page(page, channel, number):
         if not await button.count() or not await button.is_enabled():
             return False
         signature = await pagination_signature(page, selector, stable)
-        await advance_page(page, selector, signature, button, stable)
+        await advance_page(page, selector, signature, button, stable, fujian)
     return True
+
+
+async def fujian_row_url(page, row):
+    popup = None
+    try:
+        async with page.context.expect_page(timeout=6500) as opened:
+            await row.click(timeout=6500)
+        popup = await opened.value
+        await popup.wait_for_url(re.compile(r"^https?://"), wait_until="commit", timeout=12000)
+        url = url_for(page.url, popup.url)
+        parts = urlsplit(url)
+        route = parts.fragment.split("?", 1)[0] if parts.fragment else parts.path
+        if (parts.scheme != "https" or parts.hostname != HOST or parts.port not in (None, 443)
+                or not re.search(r"/(?:articleDetail|noticeDetail|bulletinDetail|detail)(?:/|$)", route, re.I)):
+            raise ValueError("官网未打开可识别的公告详情地址")
+        return url
+    finally:
+        if popup is not None:
+            await popup.close()
+
+
+async def fujian_table_list(page, state, channel, cutoff, page_limit, cursor, until, on_page):
+    from playwright.async_api import Error as PlaywrightError
+
+    selector = channel["selector"]
+    menu = channel["actions"][0]["text"]
+    if cursor.get("row_format") != "fujian-table":
+        reset_checkpoint(cursor)
+        cursor.pop("recognized", None)
+        cursor["row_format"] = "fujian-table"
+    start = cursor.get("confirmed_page", 0)
+    if state["empty"]:
+        current = await require_unblocked(page, selector)
+        if current["menu"] != menu or not current["empty"] or current["loading"]:
+            cursor["blocked"] = "未确认目标栏目的无结果提示"
+            return [], True
+        if start or cursor.get("anchors"):
+            reset_checkpoint(cursor)
+            cursor["blocked"] = "原检查点已不存在，待从首屏复核"
+            return [], True
+        cursor.update(recognized=True, confirmed_page=0, page=1, anchors=[])
+        if on_page:
+            on_page([])
+        return [], False
+    page_limit += int("confirmed_page" in cursor)
+    async with asyncio.timeout(90):
+        located = await seek_page(page, channel, start, fujian=True)
+    if not located:
+        cursor["blocked"] = "站点分页控件无法定位待补页"
+        return [], True
+
+    discovered = {}
+    seen = set()
+    for page_number in range(start, start + page_limit):
+        current = await require_unblocked(page, selector)
+        entries = [row[1:] for row in current["rows"]]
+        anchors = [page_signature(entry) for entry in entries]
+        signature = page_signature(anchors)
+        if (current["menu"] != menu or current["page"] != page_number + 1 or current["loading"]
+                or not anchors or signature in seen):
+            cursor["blocked"] = "未确认目标栏目的分页结果"
+            return list(discovered.values()), True
+        if page_number == start and lost_overlap(cursor, anchors):
+            reset_checkpoint(cursor)
+            cursor["blocked"] = "列表已变动，待从首屏重新扫描"
+            return list(discovered.values()), True
+        seen.add(signature)
+        marker = await pagination_signature(page, selector)
+        dates = []
+        candidates = {}
+        retry = cursor.get("fujian_retry") or {}
+        resolved = dict(retry["urls"]) if retry.get("signature") == signature else {}
+        unresolved = current["invalidRows"]
+        try:
+            for index, title, publication, buyer, region in current["rows"]:
+                published = timestamp(publication)
+                if not published:
+                    unresolved += 1
+                    continue
+                dates.append(published)
+                kind = classify(title) or channel.get("kind")
+                if not kind or EXCLUDED_LIST_TITLE.search(title) or not within(published, cutoff, until):
+                    continue
+                before = await require_unblocked(page, selector)
+                if any(before[key] != current[key] for key in ("menu", "page", "rows", "loading")):
+                    unresolved += 1
+                    break
+                try:
+                    index_key = str(index)
+                    url = resolved.get(index_key) or await fujian_row_url(page, page.locator(selector).nth(index))
+                except (ValueError, PlaywrightError):
+                    unresolved += 1
+                    continue
+                resolved[index_key] = url
+                candidates[url] = dict(url=url, title=title, kind=kind, published=published, buyer=buyer,
+                                       region=region, published_precision="time" if timestamp(publication, True) else "date")
+            after = await require_unblocked(page, selector)
+            if any(after[key] != current[key] for key in ("menu", "page", "rows", "loading", "invalidRows")):
+                unresolved += 1
+        except FujianCaptchaRequired:
+            if resolved:
+                cursor["fujian_retry"] = dict(signature=signature, urls=resolved)
+            if candidates and on_page:
+                on_page(list(candidates.values()))
+            raise
+        discovered.update(candidates)
+        if unresolved:
+            cursor["blocked"] = f"第 {page_number + 1} 页公告行或详情地址未确认，待重试"
+            if resolved:
+                cursor["fujian_retry"] = dict(signature=signature, urls=resolved)
+            if candidates and on_page:
+                on_page(list(candidates.values()))
+            return list(discovered.values()), True
+        if retry.get("signature") == signature:
+            cursor.pop("fujian_retry")
+        cursor.update(recognized=True, confirmed_page=page_number, page=page_number + 1, anchors=anchors)
+        if on_page:
+            on_page(list(candidates.values()))
+        next_page = page.locator(".el-pagination .btn-next").first
+        if dates and not within(max(dates), cutoff):
+            return list(discovered.values()), False
+        if not await next_page.count() or not await next_page.is_visible():
+            cursor["blocked"] = "无法确认分页末页"
+            return list(discovered.values()), True
+        if not await next_page.is_enabled() or "disabled" in (await next_page.get_attribute("class") or "").split():
+            return list(discovered.values()), False
+        if page_number + 1 == start + page_limit:
+            break
+        try:
+            await advance_page(page, selector, marker, next_page, fujian=True)
+        except PlaywrightError:
+            cursor["blocked"] = "下一页加载失败，待重试"
+            return list(discovered.values()), True
+    return list(discovered.values()), True
 
 
 async def browser_list(fetcher, channel, cutoff, page_limit, cursor, until, on_page):
     from playwright.async_api import TimeoutError
-    page = await fetcher.new_page()
+    session = getattr(fetcher, "fujian_session", None)
+    page, state = (await session.prepare(fetcher.channel_key, channel, fetcher.refresh_listing)
+                   if session else (await fetcher.new_page(), None))
+    if channel.get("fujian_table"):
+        if session:
+            rows, incomplete = await fujian_table_list(page, state, channel, cutoff, page_limit, cursor, until, on_page)
+            if incomplete and (rows or cursor.get("recognized")):
+                session.reusable_channel = fetcher.channel_key
+            return rows, incomplete
+        channel = dict(channel, selector=".el-table__body a[href]")
     rows = {}
     try:
-        response = await page.goto(channel["url"], wait_until="commit", timeout=20000)
-        if response and response.status >= 400:
-            raise ValueError(f"HTTP {response.status} {channel['url']}")
-        for action in channel.get("actions", []):
-            scope = page.locator(action["scope"]) if action.get("scope") else page
-            await scope.get_by_text(action["text"], exact=True).first.click(timeout=14000)
-            await page.wait_for_timeout(950)
         selector = channel["selector"]
-        try:
-            if ready_selector := channel.get("ready_selector"):
-                await page.locator(ready_selector).first.wait_for(timeout=12000)
-            await page.locator(selector).first.wait_for(timeout=12000)
-        except TimeoutError as exc:
-            if "请完成上方验证码" in await page.locator("body").inner_text():
-                raise ValueError("公开查询要求人工验证码，待接官方订阅或授权接口") from exc
-            raise ValueError(f"公开栏目未呈现任何可读条目 ({selector})") from exc
+        if not session:
+            response = await page.goto(channel["url"], wait_until="commit", timeout=20000)
+            if response and response.status >= 400:
+                raise ValueError(f"HTTP {response.status} {channel['url']}")
+            for action in channel.get("actions", []):
+                scope = page.locator(action["scope"]) if action.get("scope") else page
+                await scope.get_by_text(action["text"], exact=True).first.click(timeout=14000)
+                await page.wait_for_timeout(950)
+            try:
+                if ready_selector := channel.get("ready_selector"):
+                    await page.locator(ready_selector).first.wait_for(timeout=12000)
+                await page.locator(selector).first.wait_for(timeout=12000)
+            except TimeoutError as exc:
+                if "请完成上方验证码" in await page.locator("body").inner_text():
+                    raise ValueError("公开查询要求人工验证码，待接官方订阅或授权接口") from exc
+                raise ValueError(f"公开栏目未呈现任何可读条目 ({selector})") from exc
         start = cursor.get("confirmed_page", cursor.get("page", 0))
+        if state and state["empty"]:
+            if start or cursor.get("anchors"):
+                reset_checkpoint(cursor)
+                cursor["blocked"] = "原检查点已不存在，待从首屏复核"
+                return [], True
+            cursor.update(recognized=True, confirmed_page=0, page=1, anchors=[])
+            if on_page:
+                on_page([])
+            return [], False
         stable = channel.get("stable_shanghai_id", False)
         if stable and cursor.get("anchors"):
             cursor["anchors"] = [shanghai_notice_path(entry) for entry in cursor["anchors"]]
         if "confirmed_page" in cursor:
             page_limit += 1
         async with asyncio.timeout(90):
-            located = await seek_page(page, channel, start)
+            located = await seek_page(page, channel, start, bool(session))
         if not located:
             cursor["blocked"] = "站点分页控件无法定位待补页"
             return [], True
         seen = set()
         for page_number in range(start, start + page_limit):
-            html = await page.content()
+            verified_html = state.pop("verified_html", None) if session and page_number == 0 else None
+            if not verified_html:
+                if session:
+                    await require_unblocked(page, selector)
+                html = await page.content()
+            else:
+                html = verified_html
             listing, _ = list_rows(html, page.url, channel)
             rendered = BeautifulSoup(html, "html.parser").select(selector)
             dates = [date for element in rendered if (date := timestamp(list_date(element, channel)))]
@@ -678,6 +869,11 @@ async def browser_list(fetcher, channel, cutoff, page_limit, cursor, until, on_p
                 on_page(candidates)
             if rendered and len(dates) == len(rendered) and not within(max(dates), cutoff):
                 return list(rows.values()), False
+            if verified_html:
+                current = await require_unblocked(page, selector)
+                if current["loading"] or any(current[key] != state[key] for key in ("menu", "page", "rows")):
+                    cursor["blocked"] = "已保存验证后的首页，待重新校验后续分页"
+                    return list(rows.values()), True
             next_page = page.locator(channel["next"]).first
             if not await next_page.count() or not await next_page.is_enabled():
                 terminal_selector = re.sub(r":not\([^)]*\)", "", channel["next"])
@@ -691,13 +887,14 @@ async def browser_list(fetcher, channel, cutoff, page_limit, cursor, until, on_p
             try:
                 marker = await pagination_signature(page, selector, stable)
                 numeric = await numbered_page(page, channel, page_number + 2) if channel.get("pager_links") else None
-                await advance_page(page, selector, marker, numeric or next_page, stable)
+                await advance_page(page, selector, marker, numeric or next_page, stable, bool(session))
             except TimeoutError:
                 cursor["blocked"] = "下一页加载超时，待重试"
                 return list(rows.values()), True
         return list(rows.values()), True
     finally:
-        await page.close()
+        if not session:
+            await page.close()
 
 
 FUJIAN_BODY = "#right-wrapper .right, .ZFCG-business-detail"
