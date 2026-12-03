@@ -263,8 +263,11 @@ async def structured_list(fetcher, channel, cutoff, page_limit, cursor, until, o
         cursor["query_end"] = stamp(until)
     seed = channel["url"]
     rows = {}
+    if not dated_procurement:
+        cursor.pop("blocked", None)
     start = cursor.get("confirmed_page", cursor.get("page", 0))
     signatures = set()
+    seen_links = set()
     if "confirmed_page" in cursor:
         page_limit += 1
     for page in range(start, start + page_limit):
@@ -286,27 +289,62 @@ async def structured_list(fetcher, channel, cutoff, page_limit, cursor, until, o
                 raise ValueError(payload.get("msg", "交易接口未返回结果"))
             result = payload["result"]
             records = result["records"]
-            values = [dict(title=raw.get("title"), url=url_for(seed, raw["linkurl"]), published=timestamp(raw.get("webdate")))
-                      for raw in records if raw.get("linkurl")]
-            done = (page + 1) * 12 >= int(result["totalcount"])
+            if not isinstance(records, list):
+                raise ValueError("交易接口未返回可读列表")
+            raw_count, total, size = len(records), structured_total(result.get("totalcount")), 12
+            values = []
+            for raw in records:
+                if not isinstance(raw, dict) or not isinstance(raw.get("linkurl"), str):
+                    continue
+                title = plain(raw["title"]) if isinstance(raw.get("title"), str) else ""
+                link = url_for(seed, raw["linkurl"]) if raw["linkurl"].strip() else ""
+                published = timestamp(plain(raw.get("webdate")))
+                if title and link and published:
+                    values.append(dict(title=title, url=link, published=published))
         elif adapter == "xm-purchase":
-            values, done = await xiamen_list_page(fetcher, channel, page)
+            values, total, raw_count = await xiamen_list_page(fetcher, channel, page)
+            size = 10
         elif dated_procurement:
             values, done = await dated_procurement_page(fetcher, channel, page, cutoff, until)
         else:
             raise ValueError("未识别的公告采集适配器")
         links = [item["url"] for item in values]
         signature = page_signature(sorted(links) if dated_procurement else links)
-        if signature in signatures or (not values and (not done or page > 0)):
+        page_error = ""
+        if not dated_procurement:
+            expected = max(0, min(size, total - page * size))
+            if cursor.get("list_total", total) != total or (page and not expected):
+                reset_checkpoint(cursor)
+                cursor.pop("list_total", None)
+                cursor["blocked"] = "结构化列表总数变化或超出末页，待从首屏重新扫描"
+                return list(rows.values()), True
+            done = (page + 1) * size >= total
+            if len(values) != raw_count:
+                page_error = "有无效记录"
+            elif raw_count != expected:
+                page_error = "条数与总数不符"
+            elif len(set(links)) != len(links) or seen_links.intersection(links):
+                page_error = "返回重复公告"
+        if dated_procurement and (signature in signatures or (not values and (not done or page > 0))):
             cursor["blocked"] = "结构化接口重复返回同一页或分页数据缺失"
             return list(rows.values()), True
-        if page == start and lost_overlap(cursor, links):
+        anchors_changed = (lost_overlap(cursor, links) if dated_procurement else
+                           bool(cursor.get("anchors") and cursor["anchors"] != links))
+        if page == start and not page_error and anchors_changed:
             reset_checkpoint(cursor)
+            cursor.pop("list_total", None)
             cursor["blocked"] = "列表已变动，待从首屏重新扫描"
             return list(rows.values()), True
         signatures.add(signature)
-        cursor.update(recognized=True, confirmed_page=page, page=page + 1, anchors=links)
-        fresh = False
+        seen_links.update(links)
+        if not page_error:
+            cursor.update(recognized=True, confirmed_page=page, page=page + 1, anchors=links)
+            if not dated_procurement:
+                cursor["list_total"] = total
+        else:
+            cursor["blocked"] = f"结构化列表第 {page + 1} 页{page_error}，待重读该页"
+            if values:
+                cursor["recognized"] = True
         page_rows = []
         for item in values:
             title, link, published = item["title"], item["url"], item.get("published")
@@ -315,7 +353,6 @@ async def structured_list(fetcher, channel, cutoff, page_limit, cursor, until, o
                 if not cutoff <= datetime.fromisoformat(published) <= until or EXCLUDED_LIST_TITLE.search(title):
                     continue
             else:
-                fresh |= within(published, cutoff)
                 if not within(published, cutoff, until):
                     continue
             if kind and link:
@@ -324,9 +361,11 @@ async def structured_list(fetcher, channel, cutoff, page_limit, cursor, until, o
                 precision = "time" if published and published[11:19] != "00:00:00" else "date"
                 rows[link] = dict(item, kind=kind, published_precision=item.get("published_precision", precision))
                 page_rows.append(rows[link])
-        if on_page:
+        if on_page and (not page_error or page_rows):
             on_page(page_rows)
-        if done or (not dated_procurement and not fresh):
+        if page_error:
+            return list(rows.values()), True
+        if done:
             return list(rows.values()), False
         await asyncio.sleep(0.25)
     return list(rows.values()), True
@@ -396,6 +435,14 @@ def dated_procurement_candidate(item, channel):
         return dict(item, kind=kind)
 
 
+def structured_total(value):
+    if isinstance(value, str) and re.fullmatch(r"[0-9]+", value.strip()):
+        value = int(value)
+    if type(value) is not int or value < 0:
+        raise ValueError("结构化列表未返回有效总数")
+    return value
+
+
 async def xiamen_list_page(fetcher, channel, page):
     seed = channel["url"]
     data_type = channel["data_type"]
@@ -409,18 +456,26 @@ async def xiamen_list_page(fetcher, channel, page):
     records = []
     correction = channel["kind"] == "更正"
     for raw in payload["data"]:
-        if not all(raw.get(k) is not None for k in ("projid", "pubdatetime", "stage", "projname")):
+        if (not isinstance(raw, dict) or not isinstance(raw.get("projname"), str)
+                or not raw["projname"].strip() or any(
+                    type(raw.get(key)) not in (str, int) or not str(raw[key]).strip()
+                    for key in ("projid", "pubdatetime", "stage"))):
+            continue
+        published_text = plain(raw.get("publishtime"))
+        published = timestamp(published_text)
+        if not published:
             continue
         link = "/transactionInfoDetail.html?" + urlencode(dict(tab="政府采购", stage=raw["stage"],
                                                                pubdate=raw["pubdatetime"], projid=raw["projid"]))
-        number = raw.get("projcode") or ""
+        title = plain(raw["projname"])
+        number = plain(raw.get("projcode"))
         kind = ("更正" if correction else "竞争性磋商" if "[CS]" in number else "询价" if "[XJ]" in number else
-                classify(raw["projname"]) or channel["kind"])
-        records.append(dict(url=url_for(seed, link), title=raw["projname"], kind=kind, number=number,
-                            buyer=raw.get("purchasername") or "", published=timestamp(raw.get("publishtime")),
-                            published_precision="time" if timestamp(raw.get("publishtime"), True) else "date",
+                classify(title) or channel["kind"])
+        records.append(dict(url=url_for(seed, link), title=title, kind=kind, number=number,
+                            buyer=plain(raw.get("purchasername")), published=published,
+                            published_precision="time" if timestamp(published_text, True) else "date",
                             fixed_kind=correction, publication_authoritative=correction))
-    return records, (page + 1) * 10 >= int(payload["totalNum"])
+    return records, structured_total(payload.get("totalNum")), len(payload["data"])
 
 
 class Fetcher:
