@@ -20,6 +20,7 @@ FIELDS = {"budget": "预算", "deadline": "递交截止", "content": "采购内�
 TIMES = ("registration_deadline", "document_deadline", "opening_at")
 TRACED_FIELDS = ("budget", "deadline", "ceiling", "package_budgets", *TIMES)
 AMOUNT_FIELDS = ("budget", "ceiling", "package_budgets")
+REMINDER_HOLD_PREFIX = "截止预警暂缓 "
 
 
 def now():
@@ -273,6 +274,48 @@ def deadline_value(item):
     return item.get("deadline") or (proof.get("date") if proof.get("status") == "仅日期" else None)
 
 
+def restore_held_deadline(item):
+    hold = item.get("evidence", {}).get("deadline_hold")
+    return dict(item, deadline=hold["deadline"]) if hold else item
+
+
+def apply_deadline_review(prior, merged, item, trusted_revision, enrichment):
+    evidence = merged.setdefault("evidence", {})
+    previous = prior.get("evidence", {})
+    hold = previous.get("deadline_hold", {})
+    conflict = hold.get("conflict")
+    proof = item.get("evidence", {}).get("deadline", {})
+    previous_deadline = prior.get("deadline")
+    date_only = proof.get("status") == "仅日期"
+    if trusted_revision and date_only and previous_deadline and proof.get("date") != previous_deadline[:10]:
+        evidence["last_trusted_deadline"] = {
+            "deadline": previous_deadline, "evidence": previous.get("deadline")}
+        merged["deadline"] = None
+        evidence["deadline"] = proof
+        conflict = None
+    elif trusted_revision and "不一致" in proof.get("status", ""):
+        conflict = dict(evidence=proof, url=item["url"], published=item.get("published"))
+        merged["deadline"] = previous_deadline
+        if "deadline" in previous:
+            evidence["deadline"] = previous["deadline"]
+    elif item.get("deadline") and (trusted_revision or (
+            enrichment and conflict and item["url"] == conflict["url"]
+            and item.get("published") == conflict["published"])):
+        merged["deadline"] = item["deadline"]
+        if proof:
+            evidence["deadline"] = proof
+        else:
+            evidence.pop("deadline", None)
+        conflict = None
+    elif conflict:
+        merged["deadline"] = previous_deadline
+        if "deadline" in previous:
+            evidence["deadline"] = previous["deadline"]
+    evidence.pop("deadline_hold", None)
+    if conflict or merged.get("status") == "暂停":
+        evidence["deadline_hold"] = dict(deadline=merged.get("deadline"), conflict=conflict)
+
+
 def merge_package_budgets(previous, incoming, *, fill_only):
     packages = {norm(row["package"]): dict(row) for row in previous or []}
     for row in incoming or []:
@@ -337,11 +380,15 @@ def ingest(db, item, source, silent=False, destinations=(), *, enrichment=False)
             current.get("evidence", {}).get(field, {}).get("pending_revision")
             and semantic(field, item.get(field)) != semantic(field, current.get(field))
             for field in AMOUNT_FIELDS)
-    if same_notice and not confirms_revision:
+    reconsider_deadline = same_notice and bool(current.get("evidence", {}).get("deadline_hold")) and (
+        order == 1 or enrichment)
+    if same_notice and not confirms_revision and not reconsider_deadline:
         db.execute("UPDATE notices SET data=? WHERE url=?", (encode(item), item["url"]))
         if current["url"] == item["url"]:
             current.pop("link_review", None)
             for field in TRACED_FIELDS:
+                if field == "deadline" and current.get("evidence", {}).get("deadline_hold"):
+                    continue
                 if field in AMOUNT_FIELDS and order == -1:
                     continue
                 if semantic(field, current.get(field)) == semantic(field, item.get(field)):
@@ -387,13 +434,18 @@ def ingest(db, item, source, silent=False, destinations=(), *, enrichment=False)
     current_match = matches(item, rule(db))
     if project is None:
         merged = dict(item)
+        merged["evidence"] = dict(item.get("evidence", {}))
+        apply_deadline_review({}, merged, item, False, enrichment)
+        if merged["evidence"].get("deadline_hold"):
+            merged["deadline"] = None
         subscribed = current_match
         project_id = db.execute("INSERT INTO projects(identity,data,subscribed,first_seen,updated) VALUES(?,?,?,?,?)",
                                 (key, encode(merged), subscribed, time, time)).lastrowid
         changes = {}
         event = "新标讯"
     else:
-        prior = json.loads(project["data"])
+        previous_project = json.loads(project["data"])
+        prior = restore_held_deadline(previous_project)
         project_id = project["id"]
         merged = dict(prior, evidence=dict(prior.get("evidence", {})))
         if item["url"] == merged["url"]:
@@ -410,6 +462,15 @@ def ingest(db, item, source, silent=False, destinations=(), *, enrichment=False)
         stale = order == -1
         linked_revision = (correction or stage_change) and item["url"] != prior["url"] and (
             prior["url"] in item.get("related", ()))
+        same_project_number = bool(norm(item.get("number")) and norm(item.get("buyer")) and
+                                   norm(item["number"]) == norm(prior.get("number")) and
+                                   norm(item["buyer"]) == norm(prior.get("buyer")) and
+                                   norm(item.get("package")) == norm(prior.get("package")))
+        linked_to_project = original is not None and original["url"] in item.get("related", ())
+        trusted_revision = not stale and (
+            (correction and linked_revision) or
+            (order == 1 and (item["url"] == prior["url"] or
+                             (correction and (same_project_number or linked_to_project)))))
         known_precision = item.get("published_precision") or prior.get("published_precision")
         # Legacy items lacking a precision tag retain their existing timestamp comparison.
         amount_order_unknown = not linked_revision and (order is None or (order == 0 and bool(known_precision)))
@@ -461,19 +522,17 @@ def ingest(db, item, source, silent=False, destinations=(), *, enrichment=False)
                     merged[field] = value
                     if not pending:
                         merge_evidence(merged, item, field)
-            incoming_day = deadline_proof.get("date")
-            if ((correction or item["url"] == prior["url"]) and not item.get("deadline")
-                    and deadline_proof.get("status") == "仅日期"
-                    and incoming_day and incoming_day != (prior.get("deadline") or "")[:10]):
-                merged["deadline"] = None
-                merge_evidence(merged, item, "deadline")
-            elif (deadline_proof and not merged.get("deadline")
+            if (deadline_proof and not merged.get("deadline")
                   and (deadline_proof.get("status") == "仅日期" or not deadline_value(prior))
                   and (not repost or not deadline_value(prior))):
                 merge_evidence(merged, item, "deadline")
             if correction and item.get("correction"):
                 merged["correction"] = item["correction"]
-        updated = any(semantic(field, prior.get(field)) != semantic(field, merged.get(field))
+        apply_deadline_review(prior, merged, item, trusted_revision, enrichment)
+        review = merged["evidence"].get("deadline_hold")
+        new_conflict = bool(review and review.get("conflict") and
+                            review["conflict"] != prior.get("evidence", {}).get("deadline_hold", {}).get("conflict"))
+        updated = new_conflict or any(semantic(field, prior.get(field)) != semantic(field, merged.get(field))
                       for field in (*FIELDS, "correction")) or deadline_value(prior) != deadline_value(merged)
         if updated and not stale and not repost:
             merged["url"] = item["url"]
@@ -499,8 +558,14 @@ def ingest(db, item, source, silent=False, destinations=(), *, enrichment=False)
             event = "新标讯"
         if enrichment and project["subscribed"]:
             event = None
+        if review:
+            merged["deadline"] = None
         db.execute("UPDATE projects SET data=?,subscribed=?,updated=? WHERE id=?",
                    (encode(merged), subscribed, time if updated else project["updated"], project_id))
+        clock = now()
+        if reminder_terms(previous_project, project["subscribed"], clock) != reminder_terms(merged, subscribed, clock):
+            reconcile_reminder_deliveries(db, clock=clock, project_id=project_id, project_data=merged,
+                                          subscribed=subscribed)
     db.execute("""INSERT INTO notices VALUES(?,?,?,?,?,?) ON CONFLICT(url) DO UPDATE SET
                fingerprint=excluded.fingerprint,data=excluded.data""",
                (item["url"], project_id, source, fingerprint, encode(item), time))
@@ -516,16 +581,69 @@ def incomplete_identity(item):
     return not norm(item.get("buyer")) or not norm(item.get("number")) or "..." in item.get("number", "")
 
 
+def reminder_terms(item, subscribed, clock):
+    hold = item.get("evidence", {}).get("deadline_hold")
+    deadline = hold.get("deadline") if hold else item.get("deadline")
+    if not subscribed or not deadline or item.get("status") == "终止" or item.get("link_review"):
+        return None, None, False
+    remaining = datetime.fromisoformat(deadline) - clock
+    if remaining <= timedelta(0):
+        return None, None, False
+    hours = 24 if remaining <= timedelta(hours=24) else 72 if remaining <= timedelta(days=3) else None
+    return deadline, hours, bool(hold or item.get("status") == "暂停")
+
+
+def reminder_delivery_state(item, subscribed, event, clock, *, was_held=False):
+    deadline, hours, held = reminder_terms(item, subscribed, clock)
+    if not deadline or event.get("deadline") != deadline:
+        return "cancel"
+    if held:
+        return "hold"
+    if was_held and event.get("hours") != hours:
+        return "cancel"
+    return "send" if hours else "hold"
+
+
+def set_reminder_delivery_state(db, row, event, state, clock):
+    key = (row["event_id"], row["channel"])
+    error = row["error"] or ""
+    if state == "cancel":
+        db.execute("""UPDATE deliveries SET sent=?,error=? WHERE event_id=? AND channel=? AND sent IS NULL""",
+                   (stamp(clock), "已取消，截止、资格或预警档位已变化", *key))
+    elif state == "hold" and not error.startswith(REMINDER_HOLD_PREFIX):
+        held_error = REMINDER_HOLD_PREFIX + encode([row["next_try"], row["error"]])
+        db.execute("""UPDATE deliveries SET next_try=?,error=? WHERE event_id=? AND channel=? AND sent IS NULL""",
+                   (max(row["next_try"], event["deadline"]), held_error, *key))
+    elif state == "send" and error.startswith(REMINDER_HOLD_PREFIX):
+        next_try, previous_error = json.loads(error[len(REMINDER_HOLD_PREFIX):])
+        db.execute("""UPDATE deliveries SET next_try=?,error=? WHERE event_id=? AND channel=? AND sent IS NULL""",
+                   (next_try, previous_error, *key))
+
+
+def reconcile_reminder_deliveries(db, clock, *, project_id=None, project_data=None, subscribed=None):
+    if project_id is None:
+        rows = db.execute("""SELECT d.*,e.data AS event_data,p.data AS project_data,p.subscribed
+            FROM deliveries d JOIN events e ON e.id=d.event_id JOIN projects p ON p.id=e.project_id
+            WHERE d.sent IS NULL AND e.kind='截止预警'""").fetchall()
+    else:
+        rows = db.execute("""SELECT d.*,e.data AS event_data FROM deliveries d JOIN events e ON e.id=d.event_id
+            WHERE d.sent IS NULL AND e.kind='截止预警' AND e.project_id=?""", (project_id,)).fetchall()
+    for row in rows:
+        event = json.loads(row["event_data"])
+        item = project_data if project_id is not None else json.loads(row["project_data"])
+        eligible = subscribed if project_id is not None else row["subscribed"]
+        held = (row["error"] or "").startswith(REMINDER_HOLD_PREFIX)
+        state = reminder_delivery_state(item, eligible, event, clock, was_held=held)
+        set_reminder_delivery_state(db, row, event, state, clock)
+
+
 def reminders(db, destinations, clock=None):
     clock = clock or now()
+    reconcile_reminder_deliveries(db, clock)
     for row in db.execute("SELECT id,data FROM projects WHERE subscribed=1").fetchall():
         item = json.loads(row["data"])
-        deadline = item.get("deadline")
-        if not deadline or item.get("status") == "终止" or item.get("link_review"):
+        deadline, threshold, held = reminder_terms(item, True, clock)
+        if held or not threshold:
             continue
-        remaining = datetime.fromisoformat(deadline) - clock
-        if not timedelta(0) < remaining <= timedelta(days=3):
-            continue
-        threshold = 24 if remaining <= timedelta(hours=24) else 72
         emit(db, row["id"], "截止预警", {**item, "hours": threshold}, destinations,
              f"{row['id']}:{deadline}:{threshold}")

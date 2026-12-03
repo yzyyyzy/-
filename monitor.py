@@ -21,7 +21,8 @@ from feishu_messages import (MAX_PAYLOAD_BYTES, fit_feishu_lines, has_business_c
                              verification_confirmation_lines, verification_reminder_lines)
 from notice_fields import merge_attachment
 from source_validator import list_interval_minutes, CollectionPaused, ConfigurationError, DATED_PROCUREMENT, collection_guard, effective_enabled, iter_channels
-from storage import ROOT, connection, encode, ingest, now, reminders, review_fujian_link, stamp
+from storage import (REMINDER_HOLD_PREFIX, ROOT, connection, encode, ingest, now, reminder_delivery_state,
+                     reminders, review_fujian_link, set_reminder_delivery_state, stamp)
 
 LOG = logging.getLogger("monitor")
 PARSER_REVISION = 3
@@ -839,15 +840,19 @@ async def send_due(config):
                 continue
             if row["kind"] == "截止预警":
                 with connection() as db:
-                    project = db.execute("SELECT p.data,p.subscribed FROM projects p JOIN events e ON e.project_id=p.id WHERE e.id=?",
-                                         (row["event_id"],)).fetchone()
-                latest = json.loads(project["data"])
-                if (not project["subscribed"] or latest.get("status") == "终止" or
-                    item["deadline"] != latest.get("deadline") or item["deadline"] <= stamp()):
-                    with connection() as db:
-                        db.execute("UPDATE deliveries SET sent=?,error=? WHERE event_id=? AND channel=?",
-                                   (stamp(), "已取消，截止已调整或已过期", row["event_id"], channel))
-                    continue
+                    project = db.execute("""SELECT p.data,p.subscribed,d.* FROM projects p
+                        JOIN events e ON e.project_id=p.id JOIN deliveries d ON d.event_id=e.id
+                        WHERE e.id=? AND d.channel=? AND d.sent IS NULL""",
+                                         (row["event_id"], channel)).fetchone()
+                    if project is None:
+                        continue
+                    clock = now()
+                    held = (project["error"] or "").startswith(REMINDER_HOLD_PREFIX)
+                    state = reminder_delivery_state(json.loads(project["data"]), project["subscribed"],
+                                                    item, clock, was_held=held)
+                    set_reminder_delivery_state(db, project, item, state, clock)
+                    if state != "send" or project["next_try"] > stamp(clock):
+                        continue
             try:
                 if channel == "飞书":
                     lines = fit_feishu_lines(row["kind"], item, source_name=source_names.get(row["notice_source"]),
@@ -864,8 +869,10 @@ async def send_due(config):
                 error = delivery_error(exc)
                 delay = min(30 * 2 ** min(row["attempts"], 7), 3600)
                 with connection() as db:
-                    db.execute("UPDATE deliveries SET attempts=attempts+1, next_try=?, error=? WHERE event_id=? AND channel=?",
-                               (stamp(now() + timedelta(seconds=delay)), error[:120], row["event_id"], channel))
+                    db.execute("""UPDATE deliveries SET attempts=attempts+1, next_try=?, error=?
+                               WHERE event_id=? AND channel=? AND sent IS NULL AND coalesce(error,'') NOT LIKE ?""",
+                               (stamp(now() + timedelta(seconds=delay)), error[:120], row["event_id"], channel,
+                                REMINDER_HOLD_PREFIX + "%"))
             else:
                 with connection() as db:
                     db.execute("UPDATE deliveries SET attempts=attempts+1, sent=?, error=NULL WHERE event_id=? AND channel=?",
