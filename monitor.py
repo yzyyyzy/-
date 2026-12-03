@@ -1149,9 +1149,14 @@ async def main():
         handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
         logging.getLogger().addHandler(handler)
     if args.once:
+        from instance_lock import CollectionLockError, collection_instance
         from migrate_channel_ids import initialize_runtime
-        initialize_runtime()
-        await poll(force=True)
+        try:
+            with collection_instance():
+                initialize_runtime()
+                await poll(force=True)
+        except CollectionLockError as exc:
+            parser.exit(1, f"{exc}\n")
         return
     import uvicorn
     from webapp import app

@@ -14,6 +14,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 import dated_scan
 import integrity
+from instance_lock import collection_instance
 from fujian_session import FujianSession, SOURCE, VerificationChanged
 from migrate_channel_ids import initialize_runtime
 from source_validator import CollectionPaused, ConfigurationError, effective_enabled
@@ -22,7 +23,7 @@ from storage import KINDS, REGIONS, ROOT, connection, encode, matches, now, rule
 
 
 @asynccontextmanager
-async def lifespan(app):
+async def collection_lifespan(app):
     initialize_runtime()
     fujian = FujianSession({}, channel_provider=fujian_channels)
     app.state.fujian = fujian
@@ -48,6 +49,13 @@ async def lifespan(app):
         await asyncio.gather(*tasks, return_exceptions=True)
         if fujian:
             await fujian.close()
+
+
+@asynccontextmanager
+async def lifespan(app):
+    with collection_instance():
+        async with collection_lifespan(app):
+            yield
 
 
 app = FastAPI(title="消防应急标讯", lifespan=lifespan)
