@@ -19,6 +19,7 @@ FIELDS = {"budget": "预算", "deadline": "递交截止", "content": "采购内�
           "ceiling": "最高限价", "package_budgets": "分包金额"}
 TIMES = ("registration_deadline", "document_deadline", "opening_at")
 TRACED_FIELDS = ("budget", "deadline", "ceiling", "package_budgets", *TIMES)
+AMOUNT_FIELDS = ("budget", "ceiling", "package_budgets")
 
 
 def now():
@@ -240,6 +241,33 @@ def merge_evidence(merged, item, field):
         merged.setdefault("evidence", {})[field] = proof
 
 
+def publication_order(item, prior):
+    if not item.get("published") or not prior.get("published"):
+        return None
+    incoming, current = item["published"], prior["published"]
+    if "date" in (item.get("published_precision"), prior.get("published_precision")):
+        incoming, current = incoming[:10], current[:10]
+    return (incoming > current) - (incoming < current)
+
+
+def record_amount_revision(merged, item, field):
+    proof = dict(merged["evidence"].get(field, {}))
+    proof["pending_revision"] = dict(
+        status="版本先后待核", value=item[field], url=item["url"], published=item.get("published"),
+        published_precision=item.get("published_precision"),
+        evidence=item.get("evidence", {}).get(field))
+    merged["evidence"][field] = proof
+
+
+def confirms_amount_scope(field, item, pending):
+    if field != "package_budgets":
+        return item.get(field) is not None
+    incoming = package_values(item.get(field))
+    return all(value is None or incoming.get(package, (None, None))[index] is not None
+               for package, values in package_values(pending["value"]).items()
+               for index, value in enumerate(values))
+
+
 def deadline_value(item):
     proof = item.get("evidence", {}).get("deadline", {})
     return item.get("deadline") or (proof.get("date") if proof.get("status") == "仅日期" else None)
@@ -299,17 +327,34 @@ def ingest(db, item, source, silent=False, destinations=(), *, enrichment=False)
     if not item.get("deadline") and deadline_proof:
         signature["deadline_date"] = deadline_proof.get("date") or deadline_proof.get("status")
     fingerprint = hashlib.sha256(encode(signature).encode()).hexdigest()
-    if old_notice and old_notice["fingerprint"] == fingerprint:
-        db.execute("UPDATE notices SET data=? WHERE url=?", (encode(item), item["url"]))
+    same_notice = bool(old_notice and old_notice["fingerprint"] == fingerprint)
+    if same_notice:
         project = db.execute("SELECT data FROM projects WHERE id=?", (old_notice["project_id"],)).fetchone()
         current = json.loads(project["data"])
+        order = publication_order(item, current)
+        # A later publication can confirm previously withheld values without changing the notice hash.
+        confirms_revision = current["url"] == item["url"] and order == 1 and any(
+            current.get("evidence", {}).get(field, {}).get("pending_revision")
+            and semantic(field, item.get(field)) != semantic(field, current.get(field))
+            for field in AMOUNT_FIELDS)
+    if same_notice and not confirms_revision:
+        db.execute("UPDATE notices SET data=? WHERE url=?", (encode(item), item["url"]))
         if current["url"] == item["url"]:
             current.pop("link_review", None)
             for field in TRACED_FIELDS:
+                if field in AMOUNT_FIELDS and order == -1:
+                    continue
                 if semantic(field, current.get(field)) == semantic(field, item.get(field)):
+                    if (field in AMOUNT_FIELDS and
+                            current.get("evidence", {}).get(field, {}).get("pending_revision")):
+                        if order != 1:
+                            continue
+                        current["evidence"][field].pop("pending_revision")
                     merge_evidence(current, item, field)
-            if item.get("published_precision") == "time" and current.get("published_precision") != "time":
-                current.update(published=item.get("published"), published_precision="time")
+            if order == 1 or (order in (None, 0) and item.get("published_precision") == "time"
+                              and current.get("published_precision") != "time"):
+                current.update(published=item["published"],
+                               published_precision=item.get("published_precision") or current.get("published_precision"))
             if item.get("ingested_at"):
                 current["ingested_at"] = item["ingested_at"]
             db.execute("UPDATE projects SET data=? WHERE id=?", (encode(current), old_notice["project_id"]))
@@ -359,13 +404,15 @@ def ingest(db, item, source, silent=False, destinations=(), *, enrichment=False)
             merged["list_first_seen"] = item["list_first_seen"]
         correction = item["kind"] in ("更正", "终止")
         stage_change = prior["kind"] == "采购意向" and item["kind"] not in ("采购意向", "更正", "终止")
-        history = db.execute("SELECT 1 FROM notices WHERE project_id=? AND fingerprint=?",
-                             (project_id, fingerprint)).fetchone()
-        comparable = ((item["published"], prior["published"]) if
-                      item.get("published") and prior.get("published") else None)
-        if comparable and "date" in (item.get("published_precision"), prior.get("published_precision")):
-            comparable = tuple(value[:10] for value in comparable)
-        stale = bool(comparable and comparable[0] < comparable[1])
+        history = db.execute("SELECT 1 FROM notices WHERE project_id=? AND fingerprint=? AND url<>?",
+                             (project_id, fingerprint, item["url"])).fetchone()
+        order = publication_order(item, prior)
+        stale = order == -1
+        linked_revision = (correction or stage_change) and item["url"] != prior["url"] and (
+            prior["url"] in item.get("related", ()))
+        known_precision = item.get("published_precision") or prior.get("published_precision")
+        # Legacy items lacking a precision tag retain their existing timestamp comparison.
+        amount_order_unknown = not linked_revision and (order is None or (order == 0 and bool(known_precision)))
         repost = not old_notice and not correction and not stage_change and item["kind"] == prior["kind"]
         if stale and prior["kind"] in ("更正", "终止") and not correction:
             for field in ("kind", "title", "buyer", "number", "package", "region"):
@@ -383,22 +430,37 @@ def ingest(db, item, source, silent=False, destinations=(), *, enrichment=False)
                     merge_evidence(merged, item, field)
         if not norm(merged.get("buyer")) and norm(item.get("buyer")):
             merged["buyer"] = item["buyer"]
-        if not history and not stale:
+        if not stale and (not history or same_notice):
             fields = (*TRACED_FIELDS, "content", "status") if correction else (
                 *FIELDS, *TIMES, "title", "buyer", "number", "package", "region")
             for field in fields:
                 value = item.get(field)
                 if field == "package_budgets":
-                    value = merge_package_budgets(prior.get(field), value, fill_only=repost)
+                    full = merge_package_budgets(prior.get(field), value, fill_only=False)
+                    value = merge_package_budgets(prior.get(field), value, fill_only=True) if (
+                        repost or amount_order_unknown) else full
+                    if amount_order_unknown and semantic(field, full) != semantic(field, value):
+                        record_amount_revision(merged, item, field)
+                elif (field in AMOUNT_FIELDS and amount_order_unknown and value is not None
+                      and prior.get(field) is not None and value != prior[field]):
+                    record_amount_revision(merged, item, field)
+                    continue
                 same = semantic(field, value) == semantic(field, prior.get(field))
                 lost_date = field == "deadline" and deadline_value(prior) and not deadline_value(item)
-                if same and not lost_date and (not repost or field not in merged["evidence"]):
+                pending_proof = merged["evidence"].get(field, {})
+                pending = pending_proof.get("pending_revision")
+                if pending and not amount_order_unknown and not repost and confirms_amount_scope(field, item, pending):
+                    merged["evidence"][field] = {key: entry for key, entry in pending_proof.items()
+                                                 if key != "pending_revision"}
+                    pending = None
+                if same and not pending and not lost_date and (not repost or field not in merged["evidence"]):
                     merge_evidence(merged, item, field)
                 if repost and field != "package_budgets" and prior.get(field) not in (None, "", []):
                     continue
                 if value not in (None, "", []) and not same and not (field == "status" and prior.get(field) == "终止" and not correction):
                     merged[field] = value
-                    merge_evidence(merged, item, field)
+                    if not pending:
+                        merge_evidence(merged, item, field)
             incoming_day = deadline_proof.get("date")
             if ((correction or item["url"] == prior["url"]) and not item.get("deadline")
                     and deadline_proof.get("status") == "仅日期"
@@ -415,10 +477,14 @@ def ingest(db, item, source, silent=False, destinations=(), *, enrichment=False)
                       for field in (*FIELDS, "correction")) or deadline_value(prior) != deadline_value(merged)
         if updated and not stale and not repost:
             merged["url"] = item["url"]
-            merged["published"] = item.get("published") or prior.get("published")
-            merged["published_precision"] = item.get("published_precision") or prior.get("published_precision")
-        if not repost and not stale and item.get("published_precision") == "time" and item["url"] == merged["url"]:
-            merged.update(published=item.get("published"), published_precision="time")
+            if not (amount_order_unknown and item["url"] == prior["url"]
+                    and prior.get("published_precision") == "time" and item.get("published_precision") == "date"):
+                merged["published"] = item.get("published") or prior.get("published")
+                merged["published_precision"] = item.get("published_precision") or prior.get("published_precision")
+        if not repost and item["url"] == merged["url"]:
+            if order == 1 or (not stale and item.get("published_precision") == "time"):
+                merged.update(published=item["published"],
+                              published_precision=item.get("published_precision") or merged.get("published_precision"))
         subscribed = matches(merged, rule(db)) or (correction and bool(project["subscribed"]))
         stage_changed = stage_change and merged["kind"] != prior["kind"]
         if stage_changed and merged.get("number") and merged.get("buyer"):
