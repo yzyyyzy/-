@@ -5,10 +5,12 @@ import json
 import logging
 import os
 import re
+from collections import Counter, deque
 from datetime import datetime, timedelta
 from hashlib import sha256
 from hmac import digest
 from logging.handlers import RotatingFileHandler
+from time import monotonic
 from urllib.parse import urlsplit
 
 import httpx
@@ -30,6 +32,11 @@ from storage import (REMINDER_HOLD_PREFIX, ROOT, connection, encode, ingest, now
 LOG = logging.getLogger("monitor")
 PARSER_REVISION = 3
 HISTORY_LIMIT = 80
+DETAIL_SLOTS = 4
+BACKGROUND_SLOTS = 2
+# One retrying task from a repeatedly failing source while unrelated work needs slots.
+REPEATED_DETAIL_ATTEMPTS = 2
+BACKGROUND_PHASES = ("history_body", "body_review", "attachment")
 SHANGHAI_HISTORY = ("sh-cg-notice", "sh-cg-intention", "sh-gg-purchase")
 REVIEW_CHANNELS = {"zj-cg-notice", "zj-gg-purchase", "sh-cg-notice", "sh-gg-purchase", "fj-gg-engineering"}
 FEISHU_URL = re.compile(r"https://open\.(?:feishu\.cn|larksuite\.com)/open-apis/bot/v2/hook/[A-Za-z0-9-]+")
@@ -1046,22 +1053,38 @@ def enqueue_existing(db, channels):
 async def schedule_details():
     active = {}
     draining = set()
+    active_jobs = {}
+    turn = 0
     try:
         while True:
             channels = enabled_channels()
             for key, (task, _) in list(active.items()):
                 if task.done():
                     active.pop(key)
+                    active_jobs.pop(key)
                     if not task.cancelled() and (exc := task.exception()):
                         LOG.error("详情任务异常 %s: %s", key[0], exc)
             with connection() as db:
-                jobs = ready_details(db, channels, active, draining)
+                jobs = ready_details(db, channels, active, draining, turn=turn,
+                                     active_retries=Counter(source_id for source_id, retrying
+                                                            in active_jobs.values() if retrying))
             config = settings()
             for key, job in jobs:
                 source, channel = channels[job["channel"]]
-                observation.record(key[0], observation.phase_for_detail(
-                    job["priority"], bool(json.loads(job["data"]).get("attachment_check"))), "started")
+                phase = observation.phase_for_detail(job["priority"], bool(json.loads(job["data"]).get("attachment_check")))
+                retrying = job["attempts"] >= REPEATED_DETAIL_ATTEMPTS
+                observation.record(key[0], phase, "started")
+                observation.record(source["id"], phase, "repeat_failure_started" if retrying else "ordinary_started")
+                observation.latency(key[0], phase + "_due_to_dispatch",
+                                    max(job["next_try"], job["first_found"]), stamp())
+                if phase in BACKGROUND_PHASES:
+                    turn = (BACKGROUND_PHASES.index(phase) + 1) % len(BACKGROUND_PHASES)
                 active[key] = asyncio.create_task(run_detail_job(job, source, channel, config)), job["priority"]
+                started = monotonic()
+                active[key][0].add_done_callback(
+                    lambda task, source_id=source["id"], phase=phase, started=started:
+                    observation.record(source_id, phase, "slot_milliseconds", round((monotonic() - started) * 1000)))
+                active_jobs[key] = source["id"], retrying
             observation.scheduler("details", {key: priority for key, (_, priority) in active.items()}, 3)
             await asyncio.sleep(3)
     finally:
@@ -1071,15 +1094,57 @@ async def schedule_details():
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-def ready_details(db, channels, active, draining=None):
-    slots = 4 - len(active)
-    if not slots or not channels:
+def ready_details(db, channels, active, draining=None, *, turn=0, active_retries=None):
+    slots = DETAIL_SLOTS - len(active)
+    if slots <= 0 or not channels:
         return []
-    background = 2 - sum(priority > 0 for _, priority in active.values())
+    background = BACKGROUND_SLOTS - sum(priority > 0 for _, priority in active.values())
     placeholders = ",".join("?" for _ in channels)
-    jobs = db.execute(f"""SELECT * FROM detail_jobs WHERE next_try<=? AND channel IN ({placeholders})
-                          AND (? > 0 OR priority=0) ORDER BY priority,first_found,next_try,url,channel LIMIT 12""",
-                      (stamp(), *channels, background)).fetchall()
+    jobs = db.execute(f"""SELECT channel,url,priority,attempts,first_found,next_try,
+                          coalesce(json_extract(data,'$.attachment_check'),0) attachment
+                          FROM detail_jobs WHERE next_try<=? AND channel IN ({placeholders})
+                          AND (? > 0 OR priority=0) ORDER BY priority,first_found,next_try,url,channel""",
+                      (stamp(), *channels, background))
+    ready = [job for job in jobs if (job["channel"], job["url"]) not in active]
+    retries = Counter(active_retries or {})
+    selected = []
+    limited = set()
+
+    def source_id(job):
+        entry = channels[job["channel"]]
+        return entry[0]["id"] if entry else job["channel"]
+
+    sources = {source_id(job) for job in ready}
+
+    def take(job):
+        nonlocal background
+        if len(selected) == slots or (job["priority"] > 0 and background <= 0):
+            return False
+        repeated = job["attempts"] >= REPEATED_DETAIL_ATTEMPTS
+        source = source_id(job)
+        if repeated and retries[source] and len(sources) > 1:
+            limited.add((source, observation.phase_for_detail(job["priority"], job["attachment"])))
+            return False
+        selected.append((job["channel"], job["url"]))
+        background -= job["priority"] > 0
+        retries[source] += repeated
+        return True
+
+    # A retry keeps its notification priority; only its execution opportunity moves behind fresh work.
+    aged = stamp(now() - timedelta(minutes=5))
+    waiting_background = any(job["priority"] and max(job["first_found"], job["next_try"]) <= aged
+                             for job in ready)
+    # Keep one opportunity for overdue background work while retaining capacity for new notices.
+    fresh_slots = slots - int(background == BACKGROUND_SLOTS and waiting_background)
+    for job in ready:
+        if len(selected) == fresh_slots:
+            break
+        if not job["priority"] and job["attempts"] < REPEATED_DETAIL_ATTEMPTS:
+            take(job)
+    groups = {phase: deque() for phase in BACKGROUND_PHASES}
+    for job in ready:
+        if job["priority"]:
+            groups[observation.phase_for_detail(job["priority"], job["attachment"])].append(job)
     if draining is not None:
         counts = dict(db.execute("""SELECT channel,count(*) FROM detail_jobs WHERE priority=1
                     AND channel IN (?,?,?) GROUP BY channel""", SHANGHAI_HISTORY))
@@ -1087,24 +1152,33 @@ def ready_details(db, channels, active, draining=None):
         draining.update(key for key in channels if counts.get(key, 0) >= HISTORY_LIMIT)
         if background and draining and not any(key[0] in draining and priority == 1
                                                for key, (_, priority) in active.items()):
-            eligible = ",".join("?" for _ in draining)
-            preferred = db.execute(f"""SELECT * FROM detail_jobs WHERE priority=1 AND next_try<=?
-                    AND channel IN ({eligible}) ORDER BY first_found,next_try,url,channel LIMIT 5""",
-                                   (stamp(), *draining))
-            oldest = next((job for job in preferred if (job["channel"], job["url"]) not in active), None)
-            if oldest:
-                jobs = [job for job in jobs if job["priority"] == 0] + [oldest] + [
-                    job for job in jobs if job["priority"] > 0 and job != oldest]
-    selected = []
-    for job in jobs:
-        key = job["channel"], job["url"]
-        if key in active or (job["priority"] and not background):
-            continue
-        selected.append((key, job))
-        background -= bool(job["priority"])
-        if len(selected) == slots:
+            history = groups["history_body"]
+            for index, job in enumerate(history):
+                if job["channel"] in draining and take(job):
+                    del history[index]
+                    break
+    while background > 0 and len(selected) < slots:
+        for offset in range(len(BACKGROUND_PHASES)):
+            index = (turn + offset) % len(BACKGROUND_PHASES)
+            group = groups[BACKGROUND_PHASES[index]]
+            if any(take(group.popleft()) for _ in range(len(group))):
+                turn = (index + 1) % len(BACKGROUND_PHASES)
+                break
+        else:
             break
-    return selected
+    for job in ready:
+        if not job["priority"] and (job["attempts"] >= REPEATED_DETAIL_ATTEMPTS or
+                                    (len(selected) < slots and (job["channel"], job["url"]) not in selected)):
+            take(job)
+    # When an unrelated job was ready, leave spare capacity for its next dispatch.
+    for source, phase in limited:
+        observation.record(source, phase, "contention_limit")
+    for phase, candidates in groups.items():
+        if candidates:
+            reason = "background_limit" if background <= 0 else "global_limit"
+            for source in {source_id(job) for job in candidates}:
+                observation.record(source, phase, reason)
+    return [(key, db.execute("SELECT * FROM detail_jobs WHERE channel=? AND url=?", key).fetchone()) for key in selected]
 
 
 async def run_detail_job(job, source, channel, config):
@@ -1169,7 +1243,7 @@ async def schedule_backfill(fujian=None):
                 jobs = db.execute("""SELECT * FROM backfill_jobs WHERE next_try<=? AND
                     (SELECT count(*) FROM detail_jobs d WHERE d.channel=backfill_jobs.channel AND d.priority=1)<?
                     ORDER BY next_try,id""", (stamp(), HISTORY_LIMIT)).fetchall()
-                live_channels = {row[0] for row in db.execute("SELECT DISTINCT channel FROM detail_jobs WHERE priority=0")}
+                live_channels = due_live_channels(db, stamp())
                 if fujian and (fujian.lock.locked() or fujian.active(db) or fujian.pending(db)):
                     channels = {key: pair for key, pair in channels.items() if pair[0]["id"] != fujian_session.SOURCE}
             while len(active) < 2:
@@ -1190,6 +1264,11 @@ async def schedule_backfill(fujian=None):
         for task in active.values():
             task.cancel()
         await asyncio.gather(*active.values(), return_exceptions=True)
+
+
+def due_live_channels(db, at):
+    return {row[0] for row in db.execute(
+        "SELECT DISTINCT channel FROM detail_jobs WHERE priority=0 AND next_try<=?", (at,))}
 
 
 async def loop(action, interval):

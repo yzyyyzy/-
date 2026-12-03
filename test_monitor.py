@@ -1358,7 +1358,7 @@ class FlowTests(unittest.TestCase):
             enqueue(db, key, [notice(f"archive-{i}") for i in range(30)], early, 1)
             enqueue(db, key, [notice("reparse")], early, 2)
             first = ready_details(db, {key: None}, {})
-            self.assertEqual([row["priority"] for _, row in first], [1, 1])
+            self.assertEqual([row["priority"] for _, row in first], [1, 2])
             active = {identifier: (None, row["priority"]) for identifier, row in first}
             enqueue(db, key, [notice("live-later")], later, 0)
             enqueue(db, key, [notice("live-earlier")], early, 0)
