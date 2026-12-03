@@ -7,6 +7,8 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import runtime_observation as observation
+
 ROOT = Path(__file__).resolve().parent
 DB = ROOT / "data" / "notices.sqlite3"
 TZ = timezone(timedelta(hours=8))
@@ -49,13 +51,17 @@ def connection(path=None, *, read_only=False):
         db = sqlite3.connect(path, timeout=15)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys=ON")
+    if not read_only:
+        observation.transaction_started(db)
     try:
         yield db
         db.commit()
+        observation.transaction_finished(db, True)
     except BaseException:
         db.rollback()
         raise
     finally:
+        observation.transaction_finished(db, False)
         db.close()
 
 

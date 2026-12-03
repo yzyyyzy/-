@@ -8,6 +8,7 @@ from hashlib import sha256
 from urllib.parse import quote, unquote, urlencode, urljoin, urlsplit, urlunsplit
 
 import httpx
+import runtime_observation as observation
 from bs4 import BeautifulSoup
 from pypdf import PdfReader
 
@@ -272,6 +273,8 @@ async def structured_list(fetcher, channel, cutoff, page_limit, cursor, until, o
         page_limit += 1
     for page in range(start, start + page_limit):
         check_collection(fetcher)
+        observation.record(channel.get("id", "@unassigned"), "pagination",
+                           "checkpoint_reread" if page == cursor.get("confirmed_page") else "structured_request")
         if adapter == "zj-trade":
             response = await fetcher.http.post(urljoin(seed, "/inteligentsearch/rest/esinteligentsearch/getFullTextDataNew"),
                 json={"token": "", "pn": page * 12, "rn": 12, "sdt": "", "edt": "", "wd": "", "inc_wd": "",
@@ -364,6 +367,7 @@ async def structured_list(fetcher, channel, cutoff, page_limit, cursor, until, o
         if on_page and (not page_error or page_rows):
             on_page(page_rows)
         if page_error:
+            observation.record(channel.get("id", "@unassigned"), "pagination", "structured_no_progress")
             return list(rows.values()), True
         if done:
             return list(rows.values()), False
@@ -606,9 +610,11 @@ async def scan_list(fetcher, channel, cutoff, page_limit=30, *, cursor=None, unt
         if url in visited or urlsplit(url).hostname != seed_host:
             continue
         visited.add(url)
+        observation.record(channel.get("id", "@unassigned"), "pagination", "html_request")
         html, base = await fetcher.page(url)
         rows, links = list_rows(html, base, channel)
         if not rows and channel.get("render"):
+            observation.record(channel.get("id", "@unassigned"), "pagination", "html_render_retry")
             html, base = await fetcher.page(url, True)
             rows, links = list_rows(html, base, channel)
         if not rows and not links and (depth or queue or cursor.get("recognized")):
@@ -900,6 +906,7 @@ async def browser_list(fetcher, channel, cutoff, page_limit, cursor, until, on_p
         selector = channel["selector"]
         if not session:
             check_collection(fetcher)
+            observation.record(channel.get("id", "@unassigned"), "pagination", "browser_open")
             response = await page.goto(channel["url"], wait_until="commit", timeout=20000)
             if response and response.status >= 400:
                 raise ValueError(f"HTTP {response.status} {channel['url']}")
@@ -932,8 +939,11 @@ async def browser_list(fetcher, channel, cutoff, page_limit, cursor, until, on_p
         if "confirmed_page" in cursor:
             page_limit += 1
         async with asyncio.timeout(90):
+            if start:
+                observation.record(channel.get("id", "@unassigned"), "pagination", "locate_checkpoint")
             located = await seek_page(page, channel, start, bool(session), guard)
         if not located:
+            observation.record(channel.get("id", "@unassigned"), "pagination", "location_no_progress")
             cursor["blocked"] = "站点分页控件无法定位待补页"
             return [], True
         seen = set()
@@ -987,6 +997,7 @@ async def browser_list(fetcher, channel, cutoff, page_limit, cursor, until, on_p
             try:
                 marker = await pagination_signature(page, selector, stable)
                 numeric = await numbered_page(page, channel, page_number + 2) if channel.get("pager_links") else None
+                observation.record(channel.get("id", "@unassigned"), "pagination", "browser_next")
                 await advance_page(page, selector, marker, numeric or next_page, stable, bool(session), guard)
             except TimeoutError:
                 cursor["blocked"] = "下一页加载超时，待重试"

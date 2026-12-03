@@ -6,6 +6,7 @@ from hashlib import sha256
 from weakref import WeakValueDictionary
 
 import coverage_audit as audit
+import runtime_observation as observation
 from source_validator import CollectionPaused, SHARED_CHANNEL_ADAPTERS as CHANNELS
 from collector import check_collection, dated_procurement_candidate, dated_procurement_page, dated_procurement_query
 from storage import TZ, connection, encode, now, stamp
@@ -340,6 +341,9 @@ def apply_pages(db, query, day, scan, channel, enqueue, on_close, live_job):
         if covered and not first_uncovered(job, job_progress(db, job["id"], query_hash)):
             db.execute("DELETE FROM backfill_jobs WHERE id=?", (job["id"],))
             on_close(db, job)
+    observation.record(key, "pagination", "extra_window_page_applications",
+                       sum(confirmed - applied for _, applied, _, _ in pending) -
+                       (confirmed - min(applied for _, applied, _, _ in pending)), db=db)
     return sum(priority == 0 for _, priority, _ in candidates.values())
 
 
@@ -383,6 +387,7 @@ async def advance(fetcher, key, channel, day, *, enqueue, on_close, write_state,
                 checks.append(dict(page=page, action=action, result="failed"))
                 raise
             finally:
+                observation.record(key, "pagination", action)
                 LOG.info("政采列表请求 %s %s %s page=%s %s %s",
                          key, query[1], query[2][:12], page, purpose, action)
 
@@ -468,6 +473,7 @@ async def advance(fetcher, key, channel, day, *, enqueue, on_close, write_state,
                                (finished, observed if refreshed else saved["observed_at"], *query))
                 if new_page:
                     db.execute("INSERT INTO dated_list_pages VALUES(?,?,?,?,?)", (*query, new_page, encode(records)))
+                    observation.record(key, purpose, "page_checkpoint", db=db)
                 if new_page or checked:
                     db.execute("""UPDATE dated_list_scans SET next_try='',error='',failures=0
                         WHERE channel=? AND day=? AND fingerprint=?""", query)
@@ -519,6 +525,7 @@ async def advance(fetcher, key, channel, day, *, enqueue, on_close, write_state,
                 audit.attempt(db, query, old_generation, started, stamp(),
                               "changed" if isinstance(exc, ListChanged) else "failed", checks, error)
                 if isinstance(exc, ListChanged):
+                    observation.record(key, "pagination", "anchor_changed_no_progress", db=db)
                     audit.save_round(db, query, saved)
                     audit.invalidate(db, query, old_generation, stamp(), error, retry)
             return None, error, retry

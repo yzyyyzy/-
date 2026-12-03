@@ -16,11 +16,14 @@ import httpx
 import coverage_audit as audit
 import dated_scan
 import fujian_session
-from collector import check_collection, Fetcher, check_attachments, detail_body, needs_attachment_check, read_sources, scan_list, shanghai_notice_path
+from collector import (check_collection, Fetcher, FujianDetailUnavailable, check_attachments, detail_body,
+                       needs_attachment_check, read_sources, scan_list, shanghai_notice_path)
 from feishu_messages import (MAX_PAYLOAD_BYTES, fit_feishu_lines, has_business_change,
                              verification_confirmation_lines, verification_reminder_lines)
 from notice_fields import merge_attachment
 from source_validator import list_interval_minutes, CollectionPaused, ConfigurationError, DATED_PROCUREMENT, collection_guard, effective_enabled, iter_channels
+import runtime_observation as observation
+import storage
 from storage import (REMINDER_HOLD_PREFIX, ROOT, connection, encode, ingest, now, reminder_delivery_state,
                      reminders, review_fujian_link, set_reminder_delivery_state, stamp)
 
@@ -160,6 +163,7 @@ def enqueue(db, key, rows, first_found, priority, *, silent=False):
         ).fetchone():
             continue
         if key == "sh-gg-purchase" and keep_shanghai_job(db, key, row, priority, first_found, silent):
+            observation.record(key, observation.phase_for_detail(priority), "reused", db=db)
             continue
         old = db.execute("SELECT data FROM notices WHERE url=?", (row["url"],)).fetchone()
         waiting = db.execute("SELECT priority,data FROM detail_jobs WHERE channel=? AND url=?", (key, row["url"])).fetchone()
@@ -169,6 +173,7 @@ def enqueue(db, key, rows, first_found, priority, *, silent=False):
             unchanged = same_release(row, previous)
             if (previous.get("parser_revision") == PARSER_REVISION and unchanged and
                     previous.get("fetched_at", "") >= stamp(datetime.fromisoformat(first_found) - timedelta(hours=1))):
+                observation.record(key, observation.phase_for_detail(priority), "reused", db=db)
                 continue
             if unchanged:
                 job_priority = 2
@@ -181,6 +186,7 @@ def enqueue(db, key, rows, first_found, priority, *, silent=False):
                             silent=silent and queued.get("silent", False))
                 job_priority = min(job_priority, waiting["priority"])
                 if data == queued and job_priority == waiting["priority"]:
+                    observation.record(key, observation.phase_for_detail(job_priority), "reused", db=db)
                     continue
             elif not row.get("published") or (queued.get("published") or "") > row["published"]:
                 continue
@@ -191,6 +197,10 @@ def enqueue(db, key, rows, first_found, priority, *, silent=False):
                       VALUES(?,?,?,?,?,?) ON CONFLICT(channel,url) DO UPDATE SET
                       data=excluded.data,priority=excluded.priority""",
                    (key, row["url"], encode(data), job_priority, first_found, first_found))
+        phase = observation.phase_for_detail(job_priority, bool(data.get("attachment_check")))
+        observation.record(key, phase, "updated" if waiting else "created", db=db)
+        if not waiting and row.get("published_precision") == "time":
+            observation.latency(key, "publication_to_discovery", row.get("published"), first_found, db=db)
 
 
 def keep_shanghai_job(db, key, row, priority, first_found, silent):
@@ -271,10 +281,14 @@ async def capture(fetcher, key, source, channel, state, config):
                 history_from = stamp(datetime.fromisoformat(baseline) - timedelta(days=7))
                 add_backfill(db, key, history_from, baseline, True)
                 write_state(db, key, dict(history_initialized=True))
+            exists = db.execute("SELECT 1 FROM backfill_jobs WHERE channel=? AND lower_bound=? AND upper_bound=?",
+                                checkpoint).fetchone()
             db.execute("""INSERT INTO backfill_jobs(channel,lower_bound,upper_bound,silent,cursor,next_try)
                 VALUES(?,?,?,?,?,?) ON CONFLICT(channel,lower_bound,upper_bound) DO UPDATE SET
                 cursor=excluded.cursor,next_try=excluded.next_try""",
                        (*checkpoint, pristine, encode(cursor), stamp(now() + timedelta(minutes=3))))
+            if not exists or not cursor.get("blocked"):
+                observation.record(key, "backfill", "page_checkpoint" if exists else "created", db=db)
             write_state(db, key, dict(last_list=stamp()))
         initial = False
         seen.update(row["url"] for row in fresh)
@@ -336,7 +350,9 @@ async def capture(fetcher, key, source, channel, state, config):
                 not channel.get("fujian_table") or "confirmed_page" in cursor or seen):
             fujian_session.latest_checked(db, key)
         if complete:
-            db.execute("DELETE FROM backfill_jobs WHERE channel=? AND lower_bound=? AND upper_bound=?", checkpoint)
+            count = db.execute("DELETE FROM backfill_jobs WHERE channel=? AND lower_bound=? AND upper_bound=?",
+                               checkpoint).rowcount
+            observation.record(key, "backfill", "completed", count, db=db)
         else:
             if not cursor.get("recognized"):
                 add_backfill(db, key, lower, at, pristine)
@@ -359,12 +375,15 @@ def add_backfill(db, key, lower, upper, silent):
         updated = db.execute("""UPDATE OR IGNORE backfill_jobs SET lower_bound=?,upper_bound=? WHERE id=?""",
                              (min(lower, pending["lower_bound"]), max(upper, pending["upper_bound"]), pending["id"]))
         if updated.rowcount:
+            observation.record(key, "backfill", "merged", db=db)
             return
-    db.execute("""INSERT OR IGNORE INTO backfill_jobs(channel,lower_bound,upper_bound,silent,cursor,next_try)
+    inserted = db.execute("""INSERT OR IGNORE INTO backfill_jobs(channel,lower_bound,upper_bound,silent,cursor,next_try)
                   VALUES(?,?,?,?,?,?)""", (key, lower, upper, silent, "{}", stamp()))
+    observation.record(key, "backfill", "created", inserted.rowcount, db=db)
 
 
 def close_dated_window(db, job):
+    observation.record(job["channel"], "backfill", "completed", db=db)
     if job["silent"] and not json.loads(job["cursor"]).get("live_window"):
         return
     key, upper = job["channel"], job["upper_bound"]
@@ -391,9 +410,10 @@ async def capture_dated(fetcher, key, source, channel, state):
     with connection() as db:
         db.execute("BEGIN IMMEDIATE")
         write_state(db, key, dict(baseline=baseline, last_attempt=at, status="采集中"))
-        db.execute("""INSERT OR IGNORE INTO backfill_jobs(channel,lower_bound,upper_bound,silent,cursor,next_try)
+        inserted = db.execute("""INSERT OR IGNORE INTO backfill_jobs(channel,lower_bound,upper_bound,silent,cursor,next_try)
             VALUES(?,?,?,?,?,?)""", (key, lower, at, "baseline" not in state, encode(dict(live_window=True)),
                                      stamp(started + timedelta(minutes=3))))
+        observation.record(key, "backfill", "created", inserted.rowcount, db=db)
         job = db.execute("""SELECT * FROM backfill_jobs WHERE channel=? AND lower_bound=? AND upper_bound=?""",
                          (key, lower, at)).fetchone()
     identity = dated_scan.job_identity(job)
@@ -508,6 +528,8 @@ async def backfill_step(fetcher, job, channel):
             enqueue(db, job["channel"], rows, stamp(), 1, silent=bool(job["silent"]))
             db.execute("""UPDATE backfill_jobs SET cursor=? WHERE id=? AND lower_bound=? AND upper_bound=?""",
                        (encode(cursor), *interval))
+            if not cursor.get("blocked"):
+                observation.record(job["channel"], "backfill", "page_checkpoint", db=db)
             write_state(db, job["channel"], dict(last_backfill_list=stamp()))
 
     needs_verification = False
@@ -546,8 +568,11 @@ async def backfill_step(fetcher, job, channel):
                      else min(60 * 2 ** min(failures, 6), 3600)) if error else 20
             db.execute("UPDATE backfill_jobs SET cursor=?,next_try=?,error=? WHERE id=?",
                        (encode(cursor), stamp(now() + timedelta(seconds=delay)), error, job["id"]))
+            if error:
+                observation.record(job["channel"], "backfill", failure_type(error), db=db)
         else:
             db.execute("DELETE FROM backfill_jobs WHERE id=?", (job["id"],))
+            observation.record(job["channel"], "backfill", "completed", db=db)
             saved = db.execute("SELECT data FROM channels WHERE id=?", (job["channel"],)).fetchone()
             if saved and (not job["silent"] or cursor.get("live_window")):
                 state = json.loads(saved["data"])
@@ -569,6 +594,7 @@ async def process_detail(fetcher, job, source, channel, config):
         return
     row = json.loads(job["data"])
     key = job["channel"]
+    phase = observation.phase_for_detail(job["priority"], bool(row.get("attachment_check")))
     try:
         check_collection(fetcher)
         if row.get("attachment_check"):
@@ -605,6 +631,15 @@ async def process_detail(fetcher, job, source, channel, config):
                 db.execute("DELETE FROM fujian_link_reviews WHERE url=? AND correct_url IS NULL", (item["url"],))
             silent = upgraded or row.get("silent", False) or initial_history or bool(existing_bad)
             ingest(db, item, source["id"], silent, tuple(targets(config)))
+            observation.record(key, phase, "completed", db=db)
+            observation.latency(key, "discovery_to_body", job["first_found"], item["ingested_at"], db=db)
+            if old:
+                observation.record(key, phase, "parsed_key_fields_changed" if any(
+                    old_item.get(field) != item.get(field) for field in ("budget", "buyer", "deadline")
+                ) else "parsed_key_fields_unchanged", db=db)
+                gains = sum(old_item.get(field) in (None, "") and item.get(field) not in (None, "")
+                            for field in ("budget", "buyer", "deadline"))
+                observation.record(key, phase, "key_fields_added", gains, db=db)
             attachment_pending = needs_attachment_check(item) and not item.get("attachment_checked_at")
             if dated_scan.enabled(key, channel):
                 attachment_state = "not_needed" if not attachment_needed else "unknown"
@@ -631,6 +666,7 @@ async def process_detail(fetcher, job, source, channel, config):
                              silent=silent or (job["priority"] == 2 and bool(old)))
                 db.execute("""UPDATE detail_jobs SET data=?,priority=2,attempts=0,error=NULL,next_try=?
                               WHERE channel=? AND url=?""", (encode(check), stamp(), key, job["url"]))
+                observation.record(key, "attachment", "created", db=db)
             else:
                 db.execute("DELETE FROM detail_jobs WHERE channel=? AND url=?", (key, job["url"]))
             db.execute("UPDATE channels SET data=json_patch(data,?) WHERE id=?",
@@ -644,8 +680,10 @@ async def process_detail(fetcher, job, source, channel, config):
             return
         retry = min(45 * 2 ** min(job["attempts"], 7), 3600)
         with connection() as db:
-            db.execute("UPDATE detail_jobs SET attempts=attempts+1,next_try=?,error=? WHERE channel=? AND url=? AND data=?",
+            updated = db.execute("UPDATE detail_jobs SET attempts=attempts+1,next_try=?,error=? WHERE channel=? AND url=? AND data=?",
                        (stamp(now() + timedelta(seconds=retry)), str(exc)[:220], key, job["url"], job["data"]))
+            failure = "body_unverified" if isinstance(exc, FujianDetailUnavailable) else failure_type(exc)
+            observation.record(key, phase, failure, updated.rowcount, db=db)
 
 
 def reuse_attachment_fields(item, previous):
@@ -667,8 +705,10 @@ async def process_attachments(fetcher, job, row, config):
         snapshot = db.execute("SELECT source,data FROM notices WHERE url=?", (job["url"],)).fetchone()
         item = json.loads(snapshot["data"]) if snapshot else {}
         if not snapshot or any(item.get(key) != row[key] for key in ("fetched_at", "published")):
-            db.execute("DELETE FROM detail_jobs WHERE channel=? AND url=? AND data=?", params)
+            deleted = db.execute("DELETE FROM detail_jobs WHERE channel=? AND url=? AND data=?", params)
+            observation.record(params[0], "attachment", "obsolete", deleted.rowcount, db=db)
             return
+    before = {field: item.get(field) for field in ("budget", "buyer", "deadline")}
     evidence = []
     failures = await check_attachments(fetcher, item, evidence=evidence)
     check_collection(fetcher)
@@ -683,6 +723,9 @@ async def process_attachments(fetcher, job, row, config):
             if not retry:
                 item["attachment_checked_at"] = stamp()
             ingest(db, item, snapshot["source"], row["silent"], tuple(targets(config)), enrichment=True)
+            gains = sum(value in (None, "") and item.get(field) not in (None, "")
+                        for field, value in before.items())
+            observation.record(params[0], "attachment", "key_fields_added", gains, db=db)
             tracked = db.execute("""SELECT * FROM dated_notice_processing
                 WHERE channel=? AND url=? AND fetched_at=? AND attachment_manifest=?""",
                                  (*params[:2], row["fetched_at"], audit.attachment_manifest(item))).fetchall()
@@ -696,12 +739,15 @@ async def process_attachments(fetcher, job, row, config):
                     audit.attachment_outcome(list(merged.values()), retry), encode(list(merged.values())), stamp(),
                     *params[:2], outcome["published"]))
         if retry and current and current["data"] == snapshot["data"]:
+            observation.record(params[0], "attachment", "retry", db=db)
             delay = 60 * 2 ** job["attempts"]
             db.execute("""UPDATE detail_jobs SET attempts=attempts+1,next_try=?,error=?
                           WHERE channel=? AND url=? AND data=?""",
                        (stamp(now() + timedelta(seconds=delay)), str(failures[0])[:220], *params))
         else:
             db.execute("DELETE FROM detail_jobs WHERE channel=? AND url=? AND data=?", params)
+            observation.record(params[0], "attachment",
+                               "completed" if current and current["data"] == snapshot["data"] else "obsolete", db=db)
 
 
 def delivery_error(exc):
@@ -814,7 +860,7 @@ async def send_due(config):
     with connection() as db:
         reminders(db, tuple(destinations))
         pending = []
-        for row in db.execute("""SELECT d.*, e.kind, e.data, n.source AS notice_source
+        for row in db.execute("""SELECT d.*, e.kind, e.data, e.time AS event_time, n.source AS notice_source
                                  FROM deliveries d JOIN events e ON e.id=d.event_id
                                  LEFT JOIN notices n ON n.url=coalesce(nullif(json_extract(e.data,'$.source_url'),''),
                                                                       json_extract(e.data,'$.url'))
@@ -875,8 +921,10 @@ async def send_due(config):
                                 REMINDER_HOLD_PREFIX + "%"))
             else:
                 with connection() as db:
+                    received = stamp()
                     db.execute("UPDATE deliveries SET attempts=attempts+1, sent=?, error=NULL WHERE event_id=? AND channel=?",
-                               (stamp(), row["event_id"], channel))
+                               (received, row["event_id"], channel))
+                    observation.latency(channel, "event_to_receipt", row["event_time"], received, db=db)
 
 
 async def poll(force=False):
@@ -965,9 +1013,12 @@ async def schedule(fujian=None, *, on_tick=None):
                     continue
                 if key not in active and ((managed and fujian.scan_after_window_close)
                                           or state.get("next_at", "") <= stamp()):
+                    observation.record(key, "latest", "started")
                     active[key] = asyncio.create_task(run(key, source, channel, state))
             if on_tick:
                 on_tick()
+            observation.scheduler("latest", {key: True for key in active}, 15)
+            observation.flush(storage.DB)
             await asyncio.sleep(15)
     finally:
         for task in active.values():
@@ -1002,7 +1053,10 @@ async def schedule_details():
             config = settings()
             for key, job in jobs:
                 source, channel = channels[job["channel"]]
+                observation.record(key[0], observation.phase_for_detail(
+                    job["priority"], bool(json.loads(job["data"]).get("attachment_check"))), "started")
                 active[key] = asyncio.create_task(run_detail_job(job, source, channel, config)), job["priority"]
+            observation.scheduler("details", {key: priority for key, (_, priority) in active.items()}, 3)
             await asyncio.sleep(3)
     finally:
         tasks = [task for task, _ in active.values()]
@@ -1077,6 +1131,7 @@ def choose_backfill(jobs, channels, active, live_channels, ordinary_turns, histo
 
 async def schedule_backfill(fujian=None):
     active = {}
+    active_ids = {}
     ordinary_turns = 0
     dispatches = 0
     history_turns = {}
@@ -1099,6 +1154,7 @@ async def schedule_backfill(fujian=None):
             for source_id, task in list(active.items()):
                 if task.done():
                     active.pop(source_id)
+                    active_ids.pop(source_id)
                     if not task.cancelled() and (exc := task.exception()):
                         LOG.error("补采任务异常 %s: %s", source_id, exc)
             channels = enabled_channels()
@@ -1120,6 +1176,9 @@ async def schedule_backfill(fujian=None):
                 if historical:
                     history_turns[job["channel"]] = dispatches
                 active[source["id"]] = asyncio.create_task(run(job, source, channel))
+                active_ids[source["id"]] = job["id"]
+                observation.record(job["channel"], "backfill", "started")
+            observation.scheduler("backfill", active_ids, 12)
             await asyncio.sleep(12)
     finally:
         for task in active.values():

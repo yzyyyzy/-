@@ -14,11 +14,12 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 import dated_scan
 import integrity
+import runtime_observation as observation
 from instance_lock import collection_instance
 from fujian_session import FujianSession, SOURCE, VerificationChanged
 from migrate_channel_ids import initialize_runtime
 from source_validator import CollectionPaused, ConfigurationError, effective_enabled
-from monitor import fujian_channels, feishu_setup_status, loop, schedule, schedule_backfill, schedule_details, send_due, send_verification_notifications, settings, source_list, states, targets
+from monitor import HISTORY_LIMIT, fujian_channels, feishu_setup_status, loop, schedule, schedule_backfill, schedule_details, send_due, send_verification_notifications, settings, source_list, states, targets
 from storage import KINDS, REGIONS, ROOT, connection, encode, matches, now, rule, stamp
 
 
@@ -220,6 +221,19 @@ def scheduler_health(request, calculated_at):
     if tick is None:
         return "unknown"
     return "active" if calculated_at - tick < timedelta(seconds=60) else "stalled"
+
+
+@app.get("/api/v1/operations")
+def operations():
+    entries = integrity_sources()
+    managed = {key for key, source, channel in entries if source["id"] == SOURCE
+               and source.get("manual_verification") and effective_enabled(source, channel)}
+    with connection(read_only=True) as db:
+        db.execute("BEGIN")
+        current = integrity.fujian_session.active_verification(db, managed) if managed else None
+        return observation.readonly_snapshot(db, (
+            (key, source, effective_enabled(source, channel)) for key, source, channel in entries),
+            now(), bool(current), HISTORY_LIMIT)
 
 
 @app.get("/api/v1/integrity")
