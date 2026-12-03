@@ -294,6 +294,46 @@ def page_records(db, query, page):
     return json.loads(row["records"]) if row else []
 
 
+def proof_survives_complete_read(db, query, scan, current, day):
+    """Retain a whole earlier proof only if a complete response independently confirms its range."""
+    bound = db.execute("""SELECT max(upper_bound) FROM dated_list_coverage
+        WHERE channel=? AND day=? AND fingerprint=? AND generation=?""",
+                       (*query, scan["generation"])).fetchone()[0]
+    if not bound:
+        return False
+    try:
+        cutoff = datetime.fromisoformat(bound)
+    except (TypeError, ValueError):
+        return False
+    if cutoff.tzinfo is None:
+        return False
+    previous = [row for page in range(1, scan["confirmed_page"] + 1) for row in page_records(db, query, page)]
+    if len(previous) != scan["total"]:
+        return False
+
+    def members(records):
+        result = {}
+        seen = set()
+        for row in records:
+            try:
+                published = datetime.fromisoformat(row["published"])
+                identity = audit.source_id(row["url"])
+            except (KeyError, TypeError, ValueError):
+                return None
+            # Midnight values whose precision cannot be independently established stay conservative.
+            if (row.get("published_precision") != "time" or published.tzinfo is None or
+                    published.astimezone(TZ).date() != day or published.astimezone(TZ).time() == time.min or
+                    identity in seen):
+                return None
+            seen.add(identity)
+            if published <= cutoff:
+                result[identity] = (published, row.get("title"), row.get("number"), row.get("buyer"))
+        return result
+
+    old_members = members(previous)
+    return old_members is not None and old_members == members(current)
+
+
 def scan_windows(db, query, day, generation):
     key, day_text, query_hash = query
     jobs = db.execute("""SELECT j.*,d.generation,d.applied_page,d.covered_until
@@ -525,9 +565,16 @@ async def advance(fetcher, key, channel, day, *, enqueue, on_close, write_state,
                 finished = stamp()
                 if reset:
                     audit.save_round(db, query, saved)
-                    audit.invalidate(db, query, old_generation, finished, reason, finished)
+                    preserve = bool(saved["complete"] and new_page == 1 and complete and len(records) == total and
+                                    proof_survives_complete_read(db, query, saved, records, day))
+                    audit.invalidate(db, query, old_generation, finished, reason, finished, preserve_current=preserve)
                     audit.attempt(db, query, old_generation, started, finished, "changed", drift or checks, reason)
                     observation.record(key, "pagination", "restart_reused_head", db=db)
+                    if saved["complete"]:
+                        outcome = "prior_coverage_preserved" if preserve else "coverage_revalidation_required"
+                        observation.record(key, "pagination", outcome, db=db)
+                elif checked and not new_page and complete and refreshed:
+                    observation.record(key, "pagination", "coverage_revalidated", db=db)
                 if rebased:
                     observation.record(key, "pagination", "verified_prefix_continued", db=db)
                 if new_page == 1:
@@ -609,4 +656,6 @@ async def advance(fetcher, key, channel, day, *, enqueue, on_close, write_state,
                     observation.record(key, "pagination", "anchor_changed_no_progress", db=db)
                     audit.save_round(db, query, saved)
                     audit.invalidate(db, query, old_generation, stamp(), error, retry)
+                    if saved and saved["complete"]:
+                        observation.record(key, "pagination", "coverage_revalidation_required", db=db)
             return None, error, retry

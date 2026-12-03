@@ -74,14 +74,16 @@ def save_round(db, query, scan):
                 scan["confirmed_page"], scan["total"], "complete" if scan["complete"] else "scanning"))
 
 
-def invalidate(db, query, generation, detected_at, reason, retry):
+def invalidate(db, query, generation, detected_at, reason, retry, *, preserve_current=False):
     affected = db.execute("""SELECT c.generation,min(c.lower_bound),max(c.upper_bound)
         FROM dated_list_coverage c WHERE c.channel=? AND c.day=? AND c.fingerprint=? AND NOT EXISTS (
             SELECT 1 FROM dated_coverage_invalidations i WHERE i.channel=c.channel AND i.day=c.day
             AND i.fingerprint=c.fingerprint AND i.generation=c.generation)
-        GROUP BY c.generation""", query).fetchall()
-    db.execute("""UPDATE dated_scan_rounds SET result='invalidated',ended_at=coalesce(ended_at,?)
-        WHERE channel=? AND day=? AND fingerprint=? AND generation=?""", (detected_at, *query, generation))
+        AND (?=0 OR c.generation<>?) GROUP BY c.generation""",
+                       (*query, preserve_current, generation)).fetchall()
+    if not preserve_current:
+        db.execute("""UPDATE dated_scan_rounds SET result='invalidated',ended_at=coalesce(ended_at,?)
+            WHERE channel=? AND day=? AND fingerprint=? AND generation=?""", (detected_at, *query, generation))
     db.execute("""UPDATE dated_job_days SET applied_page=0,covered_until=NULL
         WHERE day=? AND fingerprint=? AND job_id IN (SELECT id FROM backfill_jobs WHERE channel=?)""",
                (query[1], query[2], query[0]))
