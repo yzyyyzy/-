@@ -156,6 +156,7 @@ class ListCoverageTests(unittest.TestCase):
             browser = playwright.chromium.launch()
             try:
                 page = browser.new_page()
+                page.clock.set_fixed_time(self.calculated_at)
                 page.route("**/*", respond)
                 page.goto("http://127.0.0.1/")
                 page.get_by_role("button", name="采集完整性", exact=True).click()

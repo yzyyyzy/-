@@ -132,6 +132,12 @@ def extract(html, row, region, body_selector=None):
     kind = row["kind"] if row.get("fixed_kind") else classify(title) or row.get("kind")
     if not kind:
         raise ValueError("详情未识别公告类别")
+    status = "终止" if kind == "终止" else ""
+    status_title = re.search(r"(暂停|中止|恢复)(?:采购|招标|交易)?(?:活动)?(?:的)?(?:公告|通知)$"
+                             r"|(?:采购|招标|交易)(暂停|中止|恢复)(?:公告|通知)$", title)
+    if status_title and kind != "终止":
+        status = "恢复" if "恢复" in status_title.groups() else "暂停"
+        kind = "更正"
     body = soup.select_one(body_selector) if body_selector else None
     if body_selector and not body:
         raise ValueError("公告正文未加载")
@@ -181,7 +187,7 @@ def extract(html, row, region, body_selector=None):
                 buyer=buyer or row.get("buyer", ""), region=location,
                 content=requirement, number=number or row.get("number", ""),
                 package=field(text, r"合同包号|包号|标包编号|分包编号"), related=related,
-                correction=correction, status="终止" if kind == "终止" else "", attachments=attachments,
+                correction=correction, status=status, attachments=attachments,
                 expected=field(text, "预计采购时间|预计采购月份") if kind == "采购意向" else "", **parsed)
 
 

@@ -205,15 +205,37 @@ def dates_from(text, label, correction, field):
     return accepted
 
 
+CORRECTION_FIELDS = rf"(?:{PROJECT_BUDGET}|{LIMIT}|{SUBMISSION_SECTION}|{'|'.join(DATE_LABELS.values())})"
+CORRECTION_FIELD_LINE = re.compile(
+    rf"^[ \t]*(?:(?:\d+|[一二三四五六七八九十]+)[、.)]\s*)?"
+    rf"(?:原(?:公告的)?|新|更正后[:：]?)?\s*(?:{PACKAGE}\s*[:：、]?\s*)?"
+    rf"{CORRECTION_FIELDS}(?=\s*[:：(]|\s*\d|\s*$)")
+CORRECTION_PACKAGE_HEADING = re.compile(rf"\s*{PACKAGE}\s*[:|]?")
+
+
+def correction_field_lines(text):
+    return "\n".join(line for line in text.splitlines()
+                     if CORRECTION_FIELD_LINE.match(line) or CORRECTION_PACKAGE_HEADING.fullmatch(line))
+
+
+def correction_rows(rows):
+    qualified = []
+    for label, value in rows:
+        line = clean(f"{label.strip()}：{value.strip()}")
+        if CORRECTION_FIELD_LINE.match(line):
+            qualified.append(line)
+    return "\n".join(qualified)
+
+
 def correction_text(text, tables):
     """Prefer expressly transcribed after-values over original values."""
     for grid in tables:
         for index, header in enumerate(grid[:5]):
             after = next((i for i, cell in enumerate(header) if "更正后" in cell or "变更后" in cell), None)
             if after is not None and after >= 2:
-                rows = [f"{row[after-2]}：{row[after]}" for row in grid[index+1:] if len(row) > after]
+                rows = [(row[after-2], row[after]) for row in grid[index+1:] if len(row) > after]
                 if rows:
-                    return "\n".join(rows)
+                    return correction_rows(rows)
     old_new = re.compile(r"更正前内容\s*[|:]\s*更正后内容[^\n]*(?:\n|$)")
     header = old_new.search(text)
     if header:
@@ -223,9 +245,9 @@ def correction_text(text, tables):
                 break
             cells = [cell.strip() for cell in line.strip(" |").split(" | ")]
             if len(cells) >= 4:
-                rows.append(f"{cells[-3]}：{cells[-1]}")
+                rows.append((cells[-3], cells[-1]))
         if rows:
-            return "\n".join(rows)
+            return correction_rows(rows)
     sections = re.findall(r"(?:^|\n)[ \t]*(?:现修改为|现调整为|现变更为|现更正为)[：:][ \t]*\n?"
                           r"(.+?)(?=\n(?:\d+[、.]|[一二三四五六七八九十]+[、.])|\Z)", text, re.S)
     return "\n".join(sections) if sections else text
@@ -235,9 +257,10 @@ def parse_fields(text, url, *, origin="公告正文", kind="", tables=()):
     text = clean(text)
     correction = kind == "更正"
     revised = correction_text(text, tables) if correction else text
-    money_text = revised
+    field_lines = correction_field_lines(revised) if correction else revised
+    money_text = field_lines
     if correction and revised == text:
-        money_text = "\n".join(line for line in text.splitlines()
+        money_text = "\n".join(line for line in field_lines.splitlines()
                                if not re.search(r"更正前|原(?:公告的)?(?:采购)?预算|原(?:公告的)?最高限价", line))
     total, ceilings, packages = find_money(money_text, url, origin)
     if tables and not correction:
@@ -258,9 +281,10 @@ def parse_fields(text, url, *, origin="公告正文", kind="", tables=()):
     for key, label in DATE_LABELS.items():
         if key == "deadline" and kind in ("采购意向", "终止"):
             continue
-        candidates = dates_from(revised, label, correction, key)
+        candidates = dates_from(field_lines if key == "deadline" else revised, label, correction, key)
         if correction and revised != text and not candidates:
-            candidates = dates_from(text, label, True, key)
+            fallback = correction_field_lines(text) if key == "deadline" else text
+            candidates = dates_from(fallback, label, True, key)
         dates = [(timed, day, raw) for date, raw in candidates for timed, day in (date_value(date),) if day]
         if not dates:
             continue

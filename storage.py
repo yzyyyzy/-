@@ -240,6 +240,57 @@ def merge_evidence(merged, item, field):
         merged.setdefault("evidence", {})[field] = proof
 
 
+def deadline_value(item):
+    proof = item.get("evidence", {}).get("deadline", {})
+    return item.get("deadline") or (proof.get("date") if proof.get("status") == "仅日期" else None)
+
+
+def merge_package_budgets(previous, incoming, *, fill_only):
+    packages = {norm(row["package"]): dict(row) for row in previous or []}
+    for row in incoming or []:
+        package = packages.setdefault(norm(row["package"]), {"package": row["package"]})
+        for key in ("amount", "ceiling"):
+            if row.get(key) is not None and (not fill_only or package.get(key) is None):
+                proof_key = key + "_evidence"
+                if package.get(key) != row[key]:
+                    package.pop(proof_key, None)
+                package[key] = row[key]
+                if proof_key in row:
+                    package[proof_key] = row[proof_key]
+    return list(packages.values())
+
+
+def business_changes(previous, current):
+    changes = {}
+    for key in ("budget", "ceiling"):
+        before, after = previous.get(key), current.get(key)
+        if before is not None and after is not None and before != after:
+            changes[FIELDS[key]] = [before, after]
+    before, after = deadline_value(previous), deadline_value(current)
+    if before and after and before != after:
+        if before[:10] != after[:10] or len(before) > 10 and len(after) > 10:
+            changes["递交截止"] = [before, after]
+    before, after = previous.get("status") or "正常采购", current.get("status") or "正常采购"
+    if before != after:
+        changes["状态"] = [before, after]
+    old_packages = package_values(previous.get("package_budgets"))
+    before_rows, after_rows = [], []
+    for row in current.get("package_budgets") or []:
+        old_amount, old_ceiling = old_packages.get(norm(row["package"]), (None, None))
+        before_row = {"package": row["package"]}
+        after_row = dict(before_row)
+        for key, before in (("amount", old_amount), ("ceiling", old_ceiling)):
+            after = row.get(key)
+            if before is not None and after is not None and before != after:
+                before_row[key], after_row[key] = before, after
+        if len(before_row) > 1:
+            before_rows.append(before_row)
+            after_rows.append(after_row)
+    if before_rows:
+        changes["分包金额"] = [before_rows, after_rows]
+    return changes
+
+
 def ingest(db, item, source, silent=False, destinations=(), *, enrichment=False):
     old_notice = db.execute("SELECT * FROM notices WHERE url=?", (item["url"],)).fetchone()
     signature = {key: semantic(key, item.get(key)) for key in
@@ -337,43 +388,53 @@ def ingest(db, item, source, silent=False, destinations=(), *, enrichment=False)
                 *FIELDS, *TIMES, "title", "buyer", "number", "package", "region")
             for field in fields:
                 value = item.get(field)
+                if field == "package_budgets":
+                    value = merge_package_budgets(prior.get(field), value, fill_only=repost)
                 same = semantic(field, value) == semantic(field, prior.get(field))
-                if same and (not repost or field not in merged["evidence"]):
+                lost_date = field == "deadline" and deadline_value(prior) and not deadline_value(item)
+                if same and not lost_date and (not repost or field not in merged["evidence"]):
                     merge_evidence(merged, item, field)
-                if repost and prior.get(field) not in (None, "", []):
+                if repost and field != "package_budgets" and prior.get(field) not in (None, "", []):
                     continue
                 if value not in (None, "", []) and not same and not (field == "status" and prior.get(field) == "终止" and not correction):
                     merged[field] = value
                     merge_evidence(merged, item, field)
-            if correction and deadline_proof and deadline_proof.get("status") in ("仅日期", "日期不一致，待核"):
+            incoming_day = deadline_proof.get("date")
+            if ((correction or item["url"] == prior["url"]) and not item.get("deadline")
+                    and deadline_proof.get("status") == "仅日期"
+                    and incoming_day and incoming_day != (prior.get("deadline") or "")[:10]):
                 merged["deadline"] = None
                 merge_evidence(merged, item, "deadline")
-            elif not correction and deadline_proof and not merged.get("deadline"):
+            elif (deadline_proof and not merged.get("deadline")
+                  and (deadline_proof.get("status") == "仅日期" or not deadline_value(prior))
+                  and (not repost or not deadline_value(prior))):
                 merge_evidence(merged, item, "deadline")
             if correction and item.get("correction"):
                 merged["correction"] = item["correction"]
-        changes = {label: [prior.get(field), merged.get(field)]
-                   for field, label in FIELDS.items() if semantic(field, prior.get(field)) != semantic(field, merged.get(field))}
-        if not history and not stale and correction and item.get("correction") and norm(prior.get("correction")) != norm(item["correction"]):
-            changes["更正事项"] = [prior.get("correction"), item["correction"]]
-        if changes and not stale and not repost:
+        updated = any(semantic(field, prior.get(field)) != semantic(field, merged.get(field))
+                      for field in (*FIELDS, "correction")) or deadline_value(prior) != deadline_value(merged)
+        if updated and not stale and not repost:
             merged["url"] = item["url"]
             merged["published"] = item.get("published") or prior.get("published")
             merged["published_precision"] = item.get("published_precision") or prior.get("published_precision")
         if not repost and not stale and item.get("published_precision") == "time" and item["url"] == merged["url"]:
             merged.update(published=item.get("published"), published_precision="time")
         subscribed = matches(merged, rule(db)) or (correction and bool(project["subscribed"]))
-        if stage_change and merged.get("number") and merged.get("buyer"):
+        stage_changed = stage_change and merged["kind"] != prior["kind"]
+        if stage_changed and merged.get("number") and merged.get("buyer"):
             new_key = identity(merged)
             if not db.execute("SELECT 1 FROM projects WHERE identity=? AND id!=?", (new_key, project_id)).fetchone():
                 db.execute("UPDATE projects SET identity=? WHERE id=?", (new_key, project_id))
-        event = "采购阶段更新" if stage_change and changes else "项目变更" if changes and not stale and not repost else None
+        changes = business_changes(prior, merged) if not stale and not repost else {}
+        if stage_changed:
+            changes["公告阶段"] = [prior["kind"], merged["kind"]]
+        event = "采购阶段更新" if stage_changed else "项目变更" if changes else None
         if not project["subscribed"] and subscribed and (enrichment or not event):
             event = "新标讯"
         if enrichment and project["subscribed"]:
             event = None
         db.execute("UPDATE projects SET data=?,subscribed=?,updated=? WHERE id=?",
-                   (encode(merged), subscribed, time if changes else project["updated"], project_id))
+                   (encode(merged), subscribed, time if updated else project["updated"], project_id))
     db.execute("""INSERT INTO notices VALUES(?,?,?,?,?,?) ON CONFLICT(url) DO UPDATE SET
                fingerprint=excluded.fingerprint,data=excluded.data""",
                (item["url"], project_id, source, fingerprint, encode(item), time))

@@ -14,6 +14,8 @@ from openpyxl import load_workbook
 import storage
 import dated_scan
 import fujian_session
+from feishu_messages import MAX_PAYLOAD_BYTES, display_amount, feishu_lines, fit_feishu_lines
+import monitor
 from collector import FujianDetailUnavailable, detail, extract, fujian_detail, list_rows, lost_overlap, read_sources, recover_fujian_detail, scan_list, shanghai_notice_path
 from monitor import fujian_channels, source_list, backfill_step, capture, choose_backfill, enqueue, process_detail, ready_details, send_verification_reminder, settings, state_save, states
 from notice_fields import parse_fields
@@ -152,11 +154,11 @@ class FlowTests(unittest.TestCase):
 
         asyncio.run(run())
         self.assertEqual(len(requests), 2)
-        self.assertIn("【待人工验证】福建省政府采购网\n受阻栏目：采购公告", requests[1]["content"]["text"])
+        self.assertIn("【需人工验证】\n福建省政府采购网\n\n触发栏目：采购公告", requests[1]["content"]["text"])
         self.assertEqual(requests[1]["content"]["text"].splitlines()[-3:], [
-            "1. 打开本机后台网页（http://127.0.0.1:8765/）",
-            "2. 进入「采集状态」，点击该栏的「打开验证窗口」",
-            "3. 在已打开的目标栏目输入验证码，点击「查询」",
+            "1. 打开本机后台 http://127.0.0.1:8765/",
+            "2. 在「采集状态」找到对应栏目，点击「打开验证窗口」",
+            "3. 在官网「采购公告」栏目输入验证码，点击「查询」",
         ])
         self.assertNotIn(config["FEISHU_SECRET"], json.dumps(requests[1]))
         with connection() as db:
@@ -177,9 +179,9 @@ class FlowTests(unittest.TestCase):
                     session.block_observation = (incident, session.page, 0, True)
                     await send_verification_reminder(None, {}, {"飞书": "https://example.test/"}, session)
                     lines = sender.await_args.args[-1]
-                    self.assertEqual(lines[0], "【待人工验证】福建省政府采购网")
-                    self.assertEqual([line for line in lines if line.startswith("受阻栏目：")],
-                                     [f"受阻栏目：{menu}"])
+                    self.assertEqual(lines[0], "【需人工验证】")
+                    self.assertEqual([line for line in lines if line.startswith("触发栏目：")],
+                                     [f"触发栏目：{menu}"])
 
         asyncio.run(run())
 
@@ -395,7 +397,8 @@ class FlowTests(unittest.TestCase):
                 await send_verification_confirmation(None, {}, host, session)
                 await send_verification_confirmation(None, {}, host, session)
                 self.assertEqual(sender.await_count, 2)
-                self.assertIn("【验证成功】福建省政府采购网 · 更正公告", sender.await_args.args[-1])
+                self.assertEqual(sender.await_args.args[-1][:2], ["【验证已恢复】", "福建省政府采购网"])
+                self.assertIn("验证栏目：更正公告", sender.await_args.args[-1])
                 with connection() as db:
                     self.assertEqual(tuple(db.execute("""SELECT attempts,sent_at FROM
                         source_verification_confirmations WHERE verification_id=?""", (old,)).fetchone()), (0, None))
@@ -741,6 +744,221 @@ class FlowTests(unittest.TestCase):
                               published="2026-11-30T09:00:00+08:00"), "zj")
             reminders(db, (), datetime.fromisoformat(changed) - timedelta(hours=20))
             self.assertEqual(db.execute("SELECT count(*) FROM events WHERE kind='截止预警'").fetchone()[0], 1)
+
+    def test_content_history_and_first_subscription_without_project_change(self):
+        row = notice("noise", kind="采购意向")
+
+        def extract_version(views, body):
+            return extract(f"<article><p>浏览次数：{views}</p>{body}</article>", row, "浙江")
+
+        initial = extract_version(3, "<p>本次项目拟采购一批相关管理用品，详细实施方案将另行公开。</p>")
+        counter_changed = extract_version(144, "<p>本次项目拟采购一批相关管理用品，详细实施方案将另行公开。</p>")
+        styled = extract_version(144, "<div>本次项目拟采购一批相关管理用品，\n<b>详细实施方案将另行公开。</b></div>")
+        matched = extract_version(144, "<p>本次项目拟采购消防应急装备，详细实施方案将另行公开。</p>")
+        # Keep the intent eligible for a first match based on its content alone.
+        for item in (initial, counter_changed, styled, matched):
+            item["title"] = "管理物资采购意向"
+        with connection() as db:
+            project = ingest(db, initial, "zj")
+            self.assertIn("浏览次数：3", initial["content"])
+            self.assertIn("浏览次数：144", counter_changed["content"])
+            ingest(db, counter_changed, "zj")
+            ingest(db, styled, "zj")
+            self.assertEqual(db.execute("SELECT count(*) FROM events").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM versions").fetchone()[0], 2)
+            ingest(db, matched, "zj")
+            ingest(db, matched, "zj")
+            event, = db.execute("SELECT kind,data FROM events").fetchall()
+            self.assertEqual(event["kind"], "新标讯")
+            self.assertEqual(json.loads(event["data"])["changes"], {})
+            item = json.loads(db.execute("SELECT data FROM projects WHERE id=?", (project,)).fetchone()[0])
+            self.assertEqual(item["content"], matched["content"])
+            ingest(db, dict(matched, content="采购消防应急装备及售后维护"), "zj")
+            self.assertEqual(db.execute("SELECT count(*) FROM events").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT count(*) FROM versions").fetchone()[0], 4)
+
+    def test_enrichment_first_match_and_later_parser_failure(self):
+        original = notice("fill", budget=None, deadline=None, buyer="", number="")
+        exact = "2026-12-08T09:00:00+08:00"
+        with connection() as db:
+            db.execute("UPDATE rules SET data=? WHERE id=1",
+                       (json.dumps(dict(storage.DEFAULT, unknown_budget=False)),))
+            project = ingest(db, original, "zj")
+            filled = dict(original, budget=2_750_000, deadline=exact, buyer="某消防救援站")
+            ingest(db, filled, "zj", enrichment=True)
+            kind, data = db.execute("SELECT kind,data FROM events").fetchone()
+            self.assertEqual(kind, "新标讯")
+            self.assertEqual(json.loads(data)["changes"], {})
+            reminders(db, (), datetime.fromisoformat(exact) - timedelta(days=2))
+            failed = dict(original, kind="更正", evidence={"deadline": {"status": "日期不一致，待核"}})
+            ingest(db, failed, "zj")
+            current = json.loads(db.execute("SELECT data FROM projects WHERE id=?", (project,)).fetchone()[0])
+            self.assertEqual((current["budget"], current["deadline"], current["buyer"]),
+                             (2_750_000, exact, "某消防救援站"))
+            self.assertEqual([r[0] for r in db.execute("SELECT kind FROM events ORDER BY id")], ["新标讯", "截止预警"])
+
+    def test_correction_noise_and_structured_amount_changes(self):
+        original = notice("original", budget=2_750_000, ceiling=2_800_000, deadline=None,
+                          package_budgets=[dict(package="包1", amount=800_000, ceiling=850_000),
+                                           dict(package="包2", amount=400_000)])
+        body = "采购需求：" + "模拟采购正文" * 100
+        updated = notice("correction", kind="更正", content=body, correction="浏览次数：144\n" + body,
+                         budget=None, deadline=None, related=[original["url"]])
+        requirement_table = [[["序号", "更正事项", "更正前内容", "更正后内容"],
+                              ["1", "采购需求", "旧要求", "示例预算金额：299万元，投标截止时间：2026-12-09"]]]
+        parsed = parse_fields("采购需求示例预算金额：299万元，投标截止时间：2026-12-09",
+                              updated["url"], kind="更正", tables=requirement_table)
+        self.assertIsNone(parsed["budget"])
+        self.assertIsNone(parsed["deadline"])
+        with connection() as db:
+            project = ingest(db, original, "zj", silent=True)
+            ingest(db, updated, "zj")
+            ingest(db, dict(updated, correction="正文调整：" + body, **{
+                "budget": parsed["budget"], "deadline": parsed["deadline"], "evidence": parsed["evidence"],
+            }), "zj")
+            self.assertEqual(db.execute("SELECT count(*) FROM events").fetchone()[0], 0)
+            revised = dict(updated, content=body + "修订", budget=3_000_000, ceiling=3_050_000,
+                           deadline="2026-12-08T09:00:00+08:00",
+                           package_budgets=[dict(package="包1", amount=900_000),
+                                            dict(package="包2", ceiling=500_000)])
+            ingest(db, revised, "zj")
+            ingest(db, revised, "zj")
+            event, = db.execute("SELECT kind,data FROM events").fetchall()
+            data = json.loads(event["data"])
+            self.assertEqual(set(data["changes"]), {"预算", "最高限价", "分包金额"})
+            self.assertEqual(data["changes"]["预算"], [2_750_000, 3_000_000])
+            self.assertEqual(data["changes"]["分包金额"],
+                             [[dict(package="包1", amount=800_000)], [dict(package="包1", amount=900_000)]])
+            self.assertEqual(data["package_budgets"][0]["ceiling"], 850_000)
+            self.assertEqual(data["package_budgets"][1]["amount"], 400_000)
+            message = "\n".join(feishu_lines(event["kind"], data))
+            self.assertIn("项目预算：275万元 → 300万元", message)
+            self.assertIn("最高限价：280万元 → 305万元", message)
+            self.assertIn("包1预算：80万元 → 90万元", message)
+            self.assertIn("递交截止：2026-12-08 09:00", message)
+            self.assertIn("查看原文：" + updated["url"], message)
+            self.assertNotIn("模拟采购正文", message)
+            ingest(db, dict(revised, budget=3_100_000), "zj", silent=True)
+            self.assertEqual(db.execute("SELECT count(*) FROM events WHERE project_id=?", (project,)).fetchone()[0], 1)
+
+    def test_date_only_and_status_updates(self):
+        original = notice("original", deadline=None, **{"evidence": {"deadline": {"status": "仅日期", "date": "2026-12-08"}}})
+        with connection() as db:
+            project = ingest(db, original, "zj", silent=True)
+            ingest(db, dict(original, evidence={"deadline": {"status": "日期不一致，待核"}}), "zj")
+            current = json.loads(db.execute("SELECT data FROM projects WHERE id=?", (project,)).fetchone()[0])
+            self.assertEqual(storage.deadline_value(current), "2026-12-08")
+            revised = dict(original, deadline="2026-12-12T09:00:00+08:00", evidence={})
+            ingest(db, revised, "zj")
+            self.assertEqual(json.loads(db.execute("SELECT data FROM events").fetchone()[0])["changes"]["递交截止"],
+                             ["2026-12-08", revised["deadline"]])
+            for action in ("暂停", "恢复", "终止"):
+                row = notice(action, title=f"消防应急装备采购项目{action}公告", kind="更正")
+                item = extract(f"<article><h1>{row['title']}</h1><p>项目编号：PRJ-2026-1</p>"
+                               "<p>本次公告事项以采购人正式通知为准。</p></article>", row, "浙江")
+                item.update(related=[original["url"]], package="1")
+                self.assertEqual(item["status"], action)
+                ingest(db, item, "zj")
+            changes = [json.loads(row["data"])["changes"] for row in db.execute("SELECT data FROM events ORDER BY id")]
+            self.assertEqual([change["状态"] for change in changes[1:]],
+                             [["正常采购", "暂停"], ["暂停", "恢复"], ["恢复", "终止"]])
+
+    def test_mock_feishu_delivery_uses_source_and_skips_obsolete_reminders(self):
+        clock = datetime(2026, 12, 7, 10, tzinfo=TZ)
+        self.enterContext(patch.object(storage, "now", return_value=clock))
+        original = notice("original", budget=2_750_000, deadline="2026-12-08T09:00:00+08:00")
+        changed = notice("extended", kind="更正", budget=3_000_000, deadline="2026-12-10T09:00:00+08:00",
+                         correction="模拟全文" * 100, published="2026-12-06T09:00:00+08:00")
+        stopped = notice("terminated", kind="终止", status="终止", budget=None, deadline=None,
+                         published="2026-12-07T09:00:00+08:00")
+        feishu = ("飞书",)
+        with connection() as db:
+            project = ingest(db, original, "zj", silent=True)
+            reminders(db, feishu, clock)
+            for _ in range(31):
+                storage.emit(db, project, "项目变更", dict(original, changes={"采购内容": ["旧正文", "新正文"]}), feishu)
+            ingest(db, changed, "zj-cg", destinations=feishu)
+            reminders(db, feishu, clock)
+            ingest(db, stopped, "zj", destinations=feishu)
+            intent = notice("intent", kind="采购意向", number="STAGE", budget=None, deadline=None)
+            ingest(db, intent, "zj", silent=True)
+            ingest(db, notice("formal", number="STAGE", related=[intent["url"]]), "zj", destinations=feishu)
+        payloads = []
+
+        def handler(request):
+            payloads.append(json.loads(request.content))
+            return httpx.Response(200, json={"code": 0})
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        with patch.object(monitor, "targets", return_value={"飞书": "https://example.org/mock"}), \
+                patch.object(monitor.httpx, "AsyncClient", return_value=client):
+            asyncio.run(monitor.send_due({"FEISHU_SECRET": "mock"}))
+        change, termination, stage = [payload["content"]["text"] for payload in payloads]
+        self.assertTrue(all(payload["msg_type"] == "text" for payload in payloads))
+        self.assertIn("递交截止：2026-12-08 09:00 → 2026-12-10 09:00", change)
+        self.assertIn("来源：浙江政府采购网", change)
+        self.assertTrue(change.endswith("查看原文：" + changed["url"]))
+        self.assertNotIn("模拟全文", change)
+        self.assertIn("【项目终止】", termination)
+        self.assertIn("项目状态：正常采购 → 终止", termination)
+        self.assertTrue(termination.endswith("查看原文：" + stopped["url"]))
+        self.assertIn("公告阶段：采购意向 → 正式采购", stage)
+        self.assertTrue(stage.endswith("查看原文：" + notice("formal")["url"]))
+        with connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM deliveries WHERE sent IS NULL AND attempts=0").fetchone()[0], 31)
+            cancelled = db.execute("SELECT count(*) FROM deliveries WHERE error LIKE '已取消，截止%'").fetchone()[0]
+            self.assertEqual(cancelled, 2)
+
+    def test_feishu_notice_layout_and_date_precision(self):
+        item = notice("real-style", title="道路日常养护采购公告", budget=1_250_500, ceiling=5000,
+                      deadline=None, published_precision="date",
+                      evidence={"deadline": {"status": "仅日期", "date": "2026-12-24"}},
+                      content="浏览次数：144\n简要规格描述：负责市政道路巡视、病害维修及汛期应急抢险。\n返回首页",
+                      package_budgets=[dict(package=str(index), amount=index * 5000) for index in range(1, 5)])
+        self.assertEqual(feishu_lines("新标讯", item, source_name="浙江政府采购网"), [
+            "【新采购公告 · 招标】", "道路日常养护采购公告", "",
+            "递交截止：2026-12-24（时间待核）", "项目预算：125.05万元", "最高限价：5,000元",
+            "地区：浙江", "采购单位：某消防救援站", "发布时间：2026-11-28", "",
+            "采购内容摘录", "负责市政道路巡视、病害维修及汛期应急抢险。", "",
+            "分包金额（已提取 4 个，展示前 3 个）", "分包1：5,000元", "分包2：1万元", "分包3：1.5万元", "",
+            "来源：浙江政府采购网", "查看原文：" + item["url"],
+        ])
+        intent = dict(item, kind="采购意向", title="长" * 110, buyer="", budget=None, ceiling=None,
+                      evidence={}, package_budgets=[], content="浏览次数：3\n返回首页")
+        self.assertEqual(feishu_lines("新标讯", intent), [
+            "【采购意向】", "长" * 99 + "…", "", "项目预算：待核", "地区：浙江", "发布时间：2026-11-28",
+            "", "查看原文：" + intent["url"],
+        ])
+        self.assertEqual(display_amount(0), "0元")
+        self.assertEqual(display_amount(1423433.4), "142.34334万元")
+
+    def test_feishu_reminder_uses_exact_remaining_time_and_status_template(self):
+        deadline = "2026-12-08T09:00:30+08:00"
+        item = notice("deadline", deadline=deadline, budget=None, hours=24)
+        for clock, remaining in (
+            ("2026-12-05T09:00:30+08:00", "约 72 小时 0 分"),
+            ("2026-12-07T09:00:31+08:00", "约 23 小时 59 分"),
+            ("2026-12-08T09:00:01+08:00", "不足 1 分钟"),
+        ):
+            lines = feishu_lines("截止预警", item, clock=datetime.fromisoformat(clock))
+            self.assertEqual(lines[:5], ["【递交截止预警】", item["title"], "",
+                                        "剩余时间：" + remaining, "递交截止：2026-12-08 09:00:30"])
+            self.assertNotIn("项目预算：待核", lines)
+        for old, new, heading in (("正常采购", "暂停", "项目暂停"), ("暂停", "恢复", "项目恢复")):
+            lines = feishu_lines("项目变更", dict(item, changes={"状态": [old, new]}))
+            self.assertEqual(lines[:5], [f"【{heading}】", item["title"], "", f"项目状态：{old} → {new}",
+                                        f"原递交截止：2026-12-08 09:00:30，以{new}公告为准"])
+
+    def test_feishu_payload_preserves_project_changes_when_packages_overflow(self):
+        rows = [dict(package=f"{index}号" + "分" * 56, amount=10_000) for index in range(120)]
+        item = notice("large", changes={"预算": [2_750_000, 3_000_000],
+                                       "分包金额": [rows, [dict(row, amount=20_000) for row in rows]]})
+        lines = fit_feishu_lines("项目变更", item, source_name=None, clock=None)
+        rendered = "\n".join(lines)
+        self.assertLess(len(rendered.encode()), MAX_PAYLOAD_BYTES - 128)
+        self.assertIn("项目预算：275万元 → 300万元", lines)
+        self.assertRegex(rendered, r"其余 [1-9]\d* 项分包金额变化见原文")
+        self.assertEqual(lines[-1], "查看原文：" + item["url"])
 
     def test_intent_transition_and_silent_backfill(self):
         with connection() as db:

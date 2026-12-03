@@ -17,6 +17,8 @@ import coverage_audit as audit
 import dated_scan
 import fujian_session
 from collector import check_collection, Fetcher, check_attachments, detail_body, needs_attachment_check, read_sources, scan_list, shanghai_notice_path
+from feishu_messages import (MAX_PAYLOAD_BYTES, fit_feishu_lines, has_business_change,
+                             verification_confirmation_lines, verification_reminder_lines)
 from notice_fields import merge_attachment
 from source_validator import list_interval_minutes, CollectionPaused, ConfigurationError, DATED_PROCUREMENT, collection_guard, effective_enabled, iter_channels
 from storage import ROOT, connection, encode, ingest, now, reminders, review_fujian_link, stamp
@@ -711,8 +713,10 @@ def delivery_error(exc):
 async def send_feishu(client, url, config, lines):
     sent_at = str(int(now().timestamp()))
     signature = base64.b64encode(digest(f"{sent_at}\n{config['FEISHU_SECRET']}".encode(), b"", "sha256")).decode()
-    response = await client.post(url, json={
-        "timestamp": sent_at, "sign": signature, "msg_type": "text", "content": {"text": "\n".join(lines)}})
+    payload = {"timestamp": sent_at, "sign": signature, "msg_type": "text", "content": {"text": "\n".join(lines)}}
+    if len(encode(payload).encode()) > MAX_PAYLOAD_BYTES:
+        raise ValueError("飞书消息超过允许大小")
+    response = await client.post(url, json=payload)
     response.raise_for_status()
     payload = response.json()
     code = payload.get("code", payload.get("StatusCode"))
@@ -732,14 +736,7 @@ async def send_verification_reminder(client, config, destinations, session):
         if not info or info["id"] != item["id"] or not info["active"]:
             return
     menu = info["menu_name"] or info["trigger_name"]
-    lines = ["【待人工验证】福建省政府采购网",
-             "受阻栏目：" + menu,
-             "发现时间：" + info["detected_at"],
-             "最早待补时间：" + (info["oldest_pending"] or "暂无记录"),
-             "操作步骤（请在运行采集器的电脑上完成）",
-             "1. 打开本机后台网页（http://127.0.0.1:8765/）",
-             "2. 进入「采集状态」，点击该栏的「打开验证窗口」",
-             "3. 在已打开的目标栏目输入验证码，点击「查询」"]
+    lines = verification_reminder_lines(menu, info["detected_at"], info["oldest_pending"])
     LOG.info("发送待验证提醒：验证 %s，尝试 %s", item["id"], item["reminder_attempts"] + 1)
     try:
         await send_feishu(client, destinations["飞书"], config, lines)
@@ -768,8 +765,7 @@ async def send_verification_confirmation(client, config, destinations, session):
         return
     channel = session.channels.get(item["channel"], {})
     menu = channel["actions"][0]["text"] if channel.get("actions") else channel.get("name", "福建政采")
-    lines = [f"【验证成功】福建省政府采购网 · {menu}", "确认时间：" + item["recovered_at"],
-             "已确认官网返回查询结果，系统将优先检查最新公告，再继续补采。"]
+    lines = verification_confirmation_lines(menu, item["recovered_at"])
     try:
         await send_feishu(client, destinations["飞书"], config, lines)
     except Exception as exc:
@@ -807,17 +803,31 @@ async def send_verification_notifications(session):
 
 async def send_due(config):
     destinations = targets(config)
+    source_names = {}
+    if "飞书" in destinations:
+        try:
+            source_names = {source["id"]: source["name"] for source in read_sources()}
+        except ConfigurationError:
+            LOG.warning("无法读取飞书消息来源名称，继续使用公告链接")
     with connection() as db:
         reminders(db, tuple(destinations))
-        pending = db.execute("""SELECT d.*, e.kind, e.data FROM deliveries d JOIN events e ON e.id=d.event_id
-                              WHERE d.sent IS NULL AND d.next_try<=? ORDER BY d.event_id LIMIT 30""",
-                             (stamp(),)).fetchall()
-    async with httpx.AsyncClient(timeout=10) as client:
-        for row in pending:
-            channel = row["channel"]
-            if channel not in destinations:
+        pending = []
+        for row in db.execute("""SELECT d.*, e.kind, e.data, n.source AS notice_source
+                                 FROM deliveries d JOIN events e ON e.id=d.event_id
+                                 LEFT JOIN notices n ON n.url=coalesce(nullif(json_extract(e.data,'$.source_url'),''),
+                                                                      json_extract(e.data,'$.url'))
+                                 WHERE d.sent IS NULL AND d.next_try<=? ORDER BY d.event_id""", (stamp(),)):
+            if row["channel"] not in destinations:
                 continue
             item = json.loads(row["data"])
+            if row["channel"] == "飞书" and row["kind"] == "项目变更" and not has_business_change(item):
+                continue
+            pending.append((row, item))
+            if len(pending) == 30:
+                break
+    async with httpx.AsyncClient(timeout=10) as client:
+        for row, item in pending:
+            channel = row["channel"]
             with connection() as db:
                 invalid = db.execute("SELECT reason FROM fujian_link_reviews WHERE url=?",
                                      (item.get("source_url") or item.get("url"),)).fetchone()
@@ -839,12 +849,8 @@ async def send_due(config):
                     continue
             try:
                 if channel == "飞书":
-                    lines = [f"【{row['kind']}】{item['title']}", f"地区：{item.get('region') or '待核'}",
-                             f"预算：{item.get('budget') if item.get('budget') is not None else '待核'}",
-                             f"采购人：{item.get('buyer') or '待核'}", f"截止：{item.get('deadline') or '待核'}"]
-                    lines.extend(f"{key}：{str(before or '待核')[:280]} → {str(after or '待核')[:280]}"
-                                 for key, (before, after) in item.get("changes", {}).items())
-                    lines.append(item.get("source_url") or item["url"])
+                    lines = fit_feishu_lines(row["kind"], item, source_name=source_names.get(row["notice_source"]),
+                                             clock=now())
                     await send_feishu(client, destinations[channel], config, lines)
                 else:
                     body = encode(dict(id=row["event_id"], kind=row["kind"], notice=item)).encode()
