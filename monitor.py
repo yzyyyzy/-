@@ -6,6 +6,7 @@ import logging
 import os
 import re
 from collections import Counter, deque
+from copy import deepcopy
 from datetime import datetime, timedelta
 from hashlib import sha256
 from hmac import digest
@@ -596,6 +597,38 @@ async def backfill_step(fetcher, job, channel):
                 write_state(db, job["channel"], update)
 
 
+# Only concurrent requests share work. A subsequent visit always observes the source anew.
+DETAIL_INFLIGHT = {}
+
+
+async def share_detail_work(key, work, channel, phase):
+    key = (asyncio.get_running_loop(), key)
+    pending = DETAIL_INFLIGHT.get(key)
+    if pending is not None:
+        observation.record(channel, phase, "inflight_reused")
+        return await asyncio.shield(pending)
+    task = asyncio.create_task(work())
+    DETAIL_INFLIGHT[key] = task
+    try:
+        return await task
+    finally:
+        DETAIL_INFLIGHT.pop(key, None)
+
+
+async def fetch_detail_work(fetcher, row, source, channel, key, phase):
+    trusted_listing = row.get("publication_authoritative") or dated_scan.enabled(key, channel)
+    if (source["id"] == "fj-gg" or not trusted_listing or row.get("published_precision") != "time" or
+            not row.get("published")):
+        return await detail_body(fetcher, row, source, channel)
+    # All parser inputs and rendering options must agree. Notification intent stays local.
+    inputs = ("url", "title", "kind", "fixed_kind", "published", "published_precision",
+              "publication_authoritative", "region", "buyer", "number", "silent")
+    rendering = ("render", "render_detail", "detail_selector")
+    context = ("body", PARSER_REVISION, source["id"], source.get("region"),
+               tuple(row.get(field) for field in inputs), tuple(channel.get(field) for field in rendering))
+    return deepcopy(await share_detail_work(context, lambda: detail_body(fetcher, row, source, channel), key, phase))
+
+
 async def process_detail(fetcher, job, source, channel, config):
     if not effective_enabled(source, channel):
         return
@@ -611,7 +644,7 @@ async def process_detail(fetcher, job, source, channel, config):
         if source["id"] == "fj-gg" and isinstance(job["attempts"], int):
             # An unverified route stays retryable; cross-list searches are less frequent.
             detail_row = dict(row, _fujian_recovery=job["attempts"] < 2 or job["attempts"] % 8 == 0)
-        item = await detail_body(fetcher, detail_row, source, channel)
+        item = await fetch_detail_work(fetcher, detail_row, source, channel, key, phase)
         check_collection(fetcher)
         attachment_needed = needs_attachment_check(item)
         item.update(fetched_at=stamp(), parser_revision=PARSER_REVISION, list_first_seen=job["first_found"])
@@ -700,16 +733,22 @@ async def process_detail(fetcher, job, source, channel, config):
 
 
 def reuse_attachment_fields(item, previous):
-    if not item.get("attachments") or not same_release(item, previous) or item["attachments"] != previous.get("attachments"):
+    if (not item.get("body_input_hash") or item["body_input_hash"] != previous.get("body_input_hash") or
+            item.get("parser_revision") != previous.get("parser_revision") or
+            not item.get("attachments") or item["attachments"] != previous.get("attachments") or
+            not same_release(item, previous)):
+        return
+    checked = previous.get("attachment_checked_at", "")
+    if checked < stamp(now() - timedelta(days=1)):
         return
     proofs = {key: proof for key, proof in previous.get("evidence", {}).items() if proof.get("origin") == "PDF 附件"}
-    # A cached attachment is useful for missing fields, but is not a fresh conflicting observation.
-    merge_attachment(item, {"evidence": proofs, **{key: previous.get(key) for key in proofs}}, compare_dates=False)
-    if not item.get("buyer") and previous.get("buyer_attachment"):
-        item.update(buyer=previous.get("buyer"), buyer_attachment=previous["buyer_attachment"])
-    checked = previous.get("attachment_checked_at", "")
-    if checked >= stamp(now() - timedelta(days=1)):
-        item["attachment_checked_at"] = checked
+    candidate = deepcopy(item)
+    # Earlier attachment evidence can fill a gap, but cannot override fresh body evidence.
+    merge_attachment(candidate, {"evidence": proofs, **{key: previous.get(key) for key in proofs}}, compare_dates=False)
+    if not candidate.get("buyer") and previous.get("buyer_attachment"):
+        candidate.update(buyer=previous.get("buyer"), buyer_attachment=previous["buyer_attachment"])
+    if not needs_attachment_check(candidate):
+        item.update(candidate, attachment_checked_at=checked)
 
 
 async def process_attachments(fetcher, job, row, config):
@@ -722,8 +761,20 @@ async def process_attachments(fetcher, job, row, config):
             observation.record(params[0], "attachment", "obsolete", deleted.rowcount, db=db)
             return
     before = {field: item.get(field) for field in ("budget", "buyer", "deadline")}
-    evidence = []
-    failures = await check_attachments(fetcher, item, evidence=evidence)
+
+    async def read_attachments():
+        candidate = deepcopy(item)
+        evidence = []
+        failures = await check_attachments(fetcher, candidate, evidence=evidence)
+        return candidate, evidence, failures
+
+    # Share only identical verified snapshots and the same notification intent.
+    if item.get("body_input_hash") and item.get("parser_revision") == PARSER_REVISION:
+        key = ("attachment", snapshot["source"], sha256(snapshot["data"].encode()).digest(), row["silent"])
+        result, evidence, failures = await share_detail_work(key, read_attachments, params[0], "attachment")
+        item = deepcopy(result)
+    else:
+        item, evidence, failures = await read_attachments()
     check_collection(fetcher)
     retry = bool(failures and needs_attachment_check(item) and job["attempts"] < 3)
     with connection() as db:
@@ -732,13 +783,19 @@ async def process_attachments(fetcher, job, row, config):
         waiting = db.execute("SELECT data FROM detail_jobs WHERE channel=? AND url=?", params[:2]).fetchone()
         if not waiting or waiting["data"] != job["data"]:
             return
-        if current and current["data"] == snapshot["data"]:
-            if not retry:
-                item["attachment_checked_at"] = stamp()
+        unchanged = bool(current and current["data"] == snapshot["data"])
+        already_applied = False
+        if current and not unchanged and item.get("body_input_hash"):
+            saved = json.loads(current["data"])
+            already_applied = bool(saved.pop("attachment_checked_at", None)) and saved == item
+        if unchanged and not retry:
+            item["attachment_checked_at"] = stamp()
+        if unchanged:
             ingest(db, item, snapshot["source"], row["silent"], tuple(targets(config)), enrichment=True)
             gains = sum(value in (None, "") and item.get(field) not in (None, "")
                         for field, value in before.items())
             observation.record(params[0], "attachment", "key_fields_added", gains, db=db)
+        if unchanged or already_applied:
             tracked = db.execute("""SELECT * FROM dated_notice_processing
                 WHERE channel=? AND url=? AND fetched_at=? AND attachment_manifest=?""",
                                  (*params[:2], row["fetched_at"], audit.attachment_manifest(item))).fetchall()
@@ -751,7 +808,7 @@ async def process_attachments(fetcher, job, row, config):
                     WHERE channel=? AND url=? AND published=?""", (
                     audit.attachment_outcome(list(merged.values()), retry), encode(list(merged.values())), stamp(),
                     *params[:2], outcome["published"]))
-        if retry and current and current["data"] == snapshot["data"]:
+        if retry and unchanged:
             observation.record(params[0], "attachment", "retry", db=db)
             delay = 60 * 2 ** job["attempts"]
             db.execute("""UPDATE detail_jobs SET attempts=attempts+1,next_try=?,error=?
@@ -760,7 +817,7 @@ async def process_attachments(fetcher, job, row, config):
         else:
             db.execute("DELETE FROM detail_jobs WHERE channel=? AND url=? AND data=?", params)
             observation.record(params[0], "attachment",
-                               "completed" if current and current["data"] == snapshot["data"] else "obsolete", db=db)
+                               "completed" if unchanged or already_applied else "obsolete", db=db)
 
 
 def delivery_error(exc):

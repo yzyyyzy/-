@@ -185,6 +185,7 @@ def extract(html, row, region, body_selector=None, *, body=None):
     number = re.split(r"信息来源\s*[:：]|交易平台\s*[:：]", number, maxsplit=1)[0].strip()
     return dict(url=row["url"], title=title, kind=kind, published=published,
                 published_precision=precision,
+                body_input_hash=sha256(json.dumps((text, tables, kind), ensure_ascii=False).encode()).hexdigest(),
                 buyer=buyer or row.get("buyer", ""), region=location,
                 content=requirement, number=number or row.get("number", ""),
                 package=field(text, r"合同包号|包号|标包编号|分包编号"), related=related,
