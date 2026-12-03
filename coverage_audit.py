@@ -150,6 +150,7 @@ def attachment_outcome(evidence, retry):
 def processing_counts(db, channel, source, members, after_article=None):
     body = dict.fromkeys(("ingested", "pending", "retrying", "failed", "unknown"), 0)
     attachments = dict.fromkeys(("not_needed", "pending", "retrying", "success", "partial", "failed", "unknown"), 0)
+    fields = dict.fromkeys(("body_not_ingested", "release_unknown", "key_fields_ready", "key_fields_missing"), 0)
     items = []
     for member in sorted(members, key=lambda row: row["article_id"]):
         url, published = member["url"], member["published"]
@@ -167,13 +168,19 @@ def processing_counts(db, channel, source, members, after_article=None):
         ingested = bool(outcome or (notice and current_release))
         body_status = "ingested" if ingested else ("retrying" if job["attempts"] else "pending") if same_job else "unknown"
         body[body_status] += 1
+        field_status = (
+            "body_not_ingested" if not ingested else
+            "release_unknown" if not current_release or not item else
+            "key_fields_missing" if any(item.get(key) in (None, "") for key in ("budget", "buyer", "deadline"))
+            else "key_fields_ready")
+        fields[field_status] += 1
         attachment_status = attachment_status_for(outcome, item, job, queued, current_release) if ingested else None
         if attachment_status:
             attachments[attachment_status] += 1
         if len(items) < 26 and (after_article is None or member["article_id"] > after_article):
             items.append(dict(article_id=member["article_id"], published=published, url=url, body=body_status,
-                              attachment=attachment_status))
-    return dict(expected=len(members), body=body, attachments=attachments, items=items[:25],
+                              attachment=attachment_status, fields=field_status))
+    return dict(expected=len(members), body=body, attachments=attachments, fields=fields, items=items[:25],
                 next_article=items[24]["article_id"] if len(items) > 25 else None)
 
 

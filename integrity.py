@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 
 import dated_scan as scan
 import fujian_session
+import runtime_observation as observation
 from source_validator import effective_enabled, list_interval_minutes
 from storage import stamp
 
@@ -89,6 +90,57 @@ def day_timeline(start, end, valid, invalid, jobs):
             timeline.append(dict(entry, state="review" if review else "pending" if ids else
                                  "gap" if known else "unknown", evidence=review, job_ids=ids))
     return sorted(timeline, key=lambda item: item["start"])
+
+
+def shadow_day(db, view, jobs, invalid, now, history_limit):
+    """Compare current evidence with existing execution windows without writing either."""
+    start, end = span(view["target"])
+
+    def union(ranges):
+        merged, _ = scan.coverage_intervals(ranges, start, end)
+        return [scan.interval(*span(part)) for part in merged]
+
+    raw_windows = []
+    for row in db.execute("""SELECT lower_bound,upper_bound FROM backfill_jobs
+        WHERE channel=? AND upper_bound>=? AND lower_bound<?""",
+        (view["id"], stamp(start)[:19], scan.format_bound(end))):
+        left, right = scan.window(row)
+        left, right = max(left, start), min(right + scan.TICK, end)
+        if left < right:
+            raw_windows.append(scan.interval(left, right))
+    result = dict(target=view["target"], evidence_supported=view["capability"]["supported"],
+                  raw_window_count=len(raw_windows), raw_window_union=union(raw_windows),
+                  run_state=view["run_state"])
+    if not result["evidence_supported"]:
+        return dict(result, effective_coverage=[], invalidated_coverage=[],
+                    unproven=[view["target"]] if start < end else [],
+                    known_gaps=None, evidence_insufficient=[view["target"]] if start < end else [],
+                    compatible_tasks=None, without_compatible_task=None, stages=None)
+
+    pending = [part for part in view["timeline"] if part["state"] != "confirmed"]
+    active = observation.activities().get("backfill")
+    threshold = dict(db.execute("SELECT channel,count(*) FROM detail_jobs WHERE channel=? AND priority=1 GROUP BY channel",
+                                (view["id"],)))
+    states = {}
+    for job in jobs:
+        states[job["id"]] = observation.backfill_state(
+            dict(job, channel=view["id"]), view["source"], view["enabled"], bool(view["verification"]),
+            threshold, active, stamp(now), history_limit)
+    task_ranges = [part for part in pending if part["job_ids"]]
+    progressed_ids = {job["id"] for job in jobs if job["confirmed_page"] or job["covered_until"]}
+    return dict(result,
+                effective_coverage=union([part for part in view["timeline"] if part["state"] == "confirmed"]),
+                invalidated_coverage=union(invalid), unproven=union(pending),
+                known_gaps=union([part for part in pending if part["state"] != "unknown"]),
+                evidence_insufficient=union([part for part in pending if part["state"] == "unknown"]),
+                without_compatible_task=union([part for part in pending if not part["job_ids"]]),
+                compatible_tasks=dict(
+                    count=len(jobs), responsible=union(task_ranges), by_state=dict(Counter(states.values())),
+                    in_progress=union([part for part in task_ranges if any(
+                        states[job_id] == "running" for job_id in part["job_ids"])]),
+                    with_saved_progress=union([part for part in task_ranges if progressed_ids.intersection(part["job_ids"])]),
+                    runnable=union([part for part in task_ranges if any(
+                        states[job_id] in ("ready", "running") for job_id in part["job_ids"])])))
 
 
 def queue_counts(db):
@@ -215,7 +267,8 @@ def diagnose(db, query, item, jobs, now, service, verification):
     return anomalies
 
 
-def channel_view(db, entry, saved, day, now, service, current, queues, outcomes, *, diagnostics=True):
+def channel_view(db, entry, saved, day, now, service, current, queues, outcomes, *, diagnostics=True,
+                 shadow_history_limit=None):
     key, source, channel = entry
     capability = coverage_capability(*entry)
     start, end = scan.day_start(day), min(scan.day_start(day + timedelta(days=1)), now)
@@ -267,6 +320,8 @@ def channel_view(db, entry, saved, day, now, service, current, queues, outcomes,
                               first_failure=outcomes.get(key, {}).get("first_failure"))
     if diagnostics:
         item["anomalies"] = diagnose(db, query, item, jobs, now, service, verification)
+    if shadow_history_limit is not None:
+        item["shadow"] = shadow_day(db, item, jobs, invalid, now, shadow_history_limit)
     return item, jobs
 
 

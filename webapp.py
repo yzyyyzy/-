@@ -259,11 +259,16 @@ def integrity_detail(channel_id: str, request: Request, date: date, before_attem
         db.execute("BEGIN")
         saved, current, queues, outcomes = integrity.snapshot(db, entries)
         view, jobs = integrity.channel_view(db, selected, saved.get(channel_id, {}), day, calculated_at,
-                                           scheduler_health(request, calculated_at), current, queues, outcomes)
+                                           scheduler_health(request, calculated_at), current, queues, outcomes,
+                                           shadow_history_limit=HISTORY_LIMIT)
         detail = dated_scan.coverage_detail(db, channel_id, channel, day, calculated_at, source=source["id"],
                                            before_attempt=before_attempt, before_round=before_round,
                                            after_article=after_article)
         detail.pop("pending_jobs")
+        reconciliation = detail["reconciliation"]
+        view["shadow"]["stages"] = (None if reconciliation is None else dict(
+            candidates=reconciliation["expected"], body=reconciliation["body"],
+            fields=reconciliation["fields"], attachments=reconciliation["attachments"]))
         limit = integrity.JOB_PAGE_SIZE
         return dict(detail, **view, jobs=jobs[job_offset:job_offset + limit],
                     next_job=job_offset + limit if job_offset + limit < len(jobs) else None)
