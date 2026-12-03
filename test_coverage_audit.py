@@ -106,6 +106,45 @@ class CoverageAuditTests(unittest.TestCase):
         with patch("dated_scan.dated_procurement_page", side_effect=page):
             asyncio.run(run())
 
+    def test_head_growth_restarts_incomplete_round_without_losing_candidates(self):
+        storage.initialize()
+        start, end = dated_scan.day_start(self.day), dated_scan.day_end(self.day)
+        with storage.connection() as db:
+            monitor.add_backfill(db, DATED, dated_scan.format_bound(start), dated_scan.format_bound(end), True)
+        rows = [self.listing(i) for i in range(3)]
+
+        async def page(_fetcher, _channel, index, lower, upper, **_kwargs):
+            self.assertEqual((lower, upper), (start, end))
+            return [rows[index]], index == len(rows) - 1, len(rows)
+
+        async def advance(refresh=False):
+            await monitor.advance_dated(object(), DATED, self.channel, self.day, refresh=refresh)
+
+        async def run():
+            await advance()
+            for number in range(3, 6):
+                rows.insert(0, self.listing(number))
+                self.at += timedelta(seconds=1)
+                await advance(refresh=True)
+                self.assertEqual(self.detail()["confirmed"], [])
+                with storage.connection() as db:
+                    checkpoint = db.execute("SELECT generation,confirmed_page FROM dated_list_scans").fetchone()
+                    self.assertEqual(tuple(checkpoint), (number - 1, 1))
+            with storage.connection() as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM detail_jobs").fetchone()[0], 4)
+                self.assertEqual(db.execute("SELECT count(*) FROM backfill_jobs").fetchone()[0], 1)
+            dated_scan.LOCKS.clear()
+            for _ in range(len(rows) - 1):
+                await advance()
+            self.assertEqual(len(self.detail()["confirmed"]), 1)
+            self.assertEqual(self.detail()["reconciliation"]["expected"], len(rows))
+            with storage.connection() as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM backfill_jobs").fetchone()[0], 0)
+                self.assertEqual(db.execute("SELECT count(*) FROM detail_jobs").fetchone()[0], len(rows))
+
+        with patch("dated_scan.dated_procurement_page", side_effect=page):
+            asyncio.run(run())
+
     def test_body_and_attachment_reconciliation_are_independent(self):
         storage.initialize()
         rows = [self.listing(i) for i in range(100)]
