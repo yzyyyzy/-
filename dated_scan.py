@@ -3,7 +3,7 @@ import json
 import logging
 from datetime import datetime, time, timedelta
 from hashlib import sha256
-from itertools import groupby
+from itertools import chain, groupby
 from time import perf_counter
 from weakref import WeakKeyDictionary, WeakValueDictionary
 
@@ -390,7 +390,7 @@ def apply_pages(db, query, day, scan, channel, enqueue, on_close, live_job, disc
     pages = ((page, page_records(db, query, page))
              for page in range(min(applied for _, applied, _, _ in pending) + 1, confirmed + 1))
     # Independently observed rows can become candidates without claiming a page checkpoint.
-    count = queue_discoveries(db, key, pending, (*((None, rows) for rows in discovered), *pages),
+    count = queue_discoveries(db, key, pending, chain(((None, rows) for rows in discovered), pages),
                               channel, enqueue, live_job)
     for job, _, lower, upper in pending:
         covered = job["covered_until"]
@@ -439,10 +439,11 @@ async def advance(fetcher, key, channel, day, *, enqueue, on_close, write_state,
         last_read = None
         checks = []
         discoveries = []
+        request_failed = False
         validated_head = None
 
         async def read(page, action):
-            nonlocal last_read, validated_head
+            nonlocal last_read, validated_head, request_failed
             check_collection(fetcher)
             if page == 1 and action == "head" and queued_at is not None and confirmed:
                 prior = VERIFIED_HEADS.get(lock)
@@ -465,6 +466,7 @@ async def advance(fetcher, key, channel, day, *, enqueue, on_close, write_state,
                                    digest=audit.digest(anchor(response[0]))))
                 return response
             except Exception:
+                request_failed = True
                 checks.append(dict(page=page, action=action, result="failed"))
                 raise
             finally:
@@ -658,6 +660,7 @@ async def advance(fetcher, key, channel, day, *, enqueue, on_close, write_state,
             error = str(exc)[:220] or type(exc).__name__
             failures = (saved["failures"] if saved else 0) + 1
             retry = stamp(now() + timedelta(seconds=min(60 * 2 ** min(failures - 1, 6), 3600)))
+            changed_since_saved = reset or isinstance(exc, ListChanged)
             with connection() as db:
                 db.execute("BEGIN IMMEDIATE")
                 db.execute("""INSERT INTO dated_list_scans(channel,day,fingerprint,generation,observed_at,
@@ -669,11 +672,13 @@ async def advance(fetcher, key, channel, day, *, enqueue, on_close, write_state,
                 if last_read:
                     write_state(db, key, {"last_list" if live_job is not None else "last_backfill_list": last_read})
                 audit.attempt(db, query, old_generation, started, stamp(),
-                              "changed" if isinstance(exc, ListChanged) else "failed", checks, error)
-                if isinstance(exc, ListChanged):
+                              "changed" if changed_since_saved else "failed", checks, error)
+                if discoveries and (isinstance(exc, ListChanged) or request_failed):
                     windows = scan_windows(db, query, day, old_generation)
                     queue_discoveries(db, key, windows, ((None, rows) for rows in discoveries),
                                       channel, enqueue, live_job)
+                if changed_since_saved:
+                    # The page transaction rolled back; an observed contradiction still revokes the old proof.
                     observation.record(key, "pagination", "anchor_changed_no_progress", db=db)
                     audit.save_round(db, query, saved)
                     audit.invalidate(db, query, old_generation, stamp(), error, retry)

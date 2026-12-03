@@ -176,6 +176,23 @@ class DatedProgressTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((scan["generation"], scan["confirmed_page"], covered), (2, 1, 0))
         self.assertEqual(queued, r.exposed)
 
+    async def test_valid_response_before_later_network_failure_preserves_candidates_only(self):
+        r = self.run_replay()
+        r.rows = [posting(i) for i in range(4)]
+        await r.advance()
+
+        def disconnect(replay, index):
+            if len(replay.calls) == 4:
+                raise TimeoutError("mock failure reading final head")
+
+        r.inject = disconnect
+        await r.advance()
+        self.assertEqual(r.state()[1], r.exposed)
+        self.assertEqual(r.state()[2:], (0, 1))
+        self.assertEqual(r.state()[0]["confirmed_page"], 1)
+        await r.advance()
+        self.assertEqual(r.state()[2:], (1, 0))
+
     async def test_failed_commit_leaves_no_new_page_or_candidate(self):
         r = self.run_replay()
         r.rows = [posting(i) for i in range(4)]
