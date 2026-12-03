@@ -651,7 +651,8 @@ def reuse_attachment_fields(item, previous):
     if not item.get("attachments") or not same_release(item, previous) or item["attachments"] != previous.get("attachments"):
         return
     proofs = {key: proof for key, proof in previous.get("evidence", {}).items() if proof.get("origin") == "PDF 附件"}
-    merge_attachment(item, {"evidence": proofs, **{key: previous.get(key) for key in proofs}})
+    # A cached attachment is useful for missing fields, but is not a fresh conflicting observation.
+    merge_attachment(item, {"evidence": proofs, **{key: previous.get(key) for key in proofs}}, compare_dates=False)
     if not item.get("buyer") and previous.get("buyer_attachment"):
         item.update(buyer=previous.get("buyer"), buyer_attachment=previous["buyer_attachment"])
     checked = previous.get("attachment_checked_at", "")

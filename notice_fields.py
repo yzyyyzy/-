@@ -184,24 +184,27 @@ def table_amounts(tables, url):
 
 def dates_from(text, label, correction, field):
     separator = r"[\s:：|为于，,。()]*"
-    joined = rf"(?P<label>{label})(?:\s*\([^)\n]{{1,100}}\))?{separator}(?P<date>{DATE})"
+    joined = rf"(?P<label>{label})(?:[ \t]*\((?P<qualifier>[^)\n]{{1,100}})\))?{separator}(?P<date>{DATE})"
     candidates = list(re.finditer(joined, text))
     if field == "deadline":
         candidates += list(re.finditer(
             rf"(?P<label>{SUBMISSION_SECTION})[\s:|、,，]*(?:截止)?时间{separator}(?P<date>{DATE})", text))
     accepted = []
     for match in candidates:
-        prior = text[max(0, match.start() - 30):match.start()].split("\n")[-1]
+        prior = text[text.rfind("\n", 0, match.start()) + 1:match.start()]
         tail = text[match.end():match.end() + 120].split("\n")[0]
+        qualifier = match.groupdict().get("qualifier") or ""
+        scope = re.search(PACKAGE, qualifier) or re.fullmatch(rf"\s*{PACKAGE}[ \t:：|、的]*", prior)
+        package = scope[0].strip() if scope else ""
         if correction:
             changed = re.search(r"(?:现(?:延期|调整|变更|更正)?|更正后(?:内容)?|调整后|变更后|延期后|改为|延期至|更正为|变更为|调整为)\s*(?:为|至|到|[:：|])?\s*(" + DATE + ")", tail)
             if changed:
-                accepted.append((changed[1], match["label"] + " · " + changed[0]))
+                accepted.append((changed[1], match["label"] + " · " + changed[0], package))
                 continue
             if prior.rstrip().endswith("原") or re.search(r"原(?:公告|定|截止|时间|为|[:：])|更正前|变更前", prior):
                 continue
         raw = match["date"]
-        accepted.append((raw, match["label"] + "：" + raw))
+        accepted.append((raw, match["label"] + "：" + raw, package))
     return accepted
 
 
@@ -285,28 +288,56 @@ def parse_fields(text, url, *, origin="公告正文", kind="", tables=()):
         if correction and revised != text and not candidates:
             fallback = correction_field_lines(text) if key == "deadline" else text
             candidates = dates_from(fallback, label, True, key)
-        dates = [(timed, day, raw) for date, raw in candidates for timed, day in (date_value(date),) if day]
-        if not dates:
-            continue
-        unique = {(timed, day) for timed, day, _ in dates if timed}
-        if len(unique) > 1 or (not unique and len({day for _, day, _ in dates}) > 1):
-            result["evidence"][key] = evidence(url, origin, " / ".join(raw for _, _, raw in dates[:4]), "日期不一致，待核")
-        else:
-            timed, day, raw = next((entry for entry in dates if entry[0]), dates[0])
-            result[key] = timed
-            result["evidence"][key] = evidence(url, origin, raw, "已提取" if timed else "仅日期", day)
+        dates = []
+        package_candidates = []
+        for date, raw, package in candidates:
+            timed, day = date_value(date)
+            if day and package:
+                package_candidates.append(dict(package=package, date=day, time=timed, raw=raw))
+            elif day:
+                dates.append((timed, day, raw))
+        if dates:
+            if len({timed for timed, _, _ in dates if timed}) > 1 or len({day for _, day, _ in dates}) > 1:
+                result["evidence"][key] = evidence(url, origin, " / ".join(raw for _, _, raw in dates[:4]),
+                                                   "日期不一致，待核")
+            else:
+                timed, day, raw = next((entry for entry in dates if entry[0]), dates[0])
+                result[key] = timed
+                result["evidence"][key] = evidence(url, origin, raw, "已提取" if timed else "仅日期", day)
+        if package_candidates:
+            proof = result["evidence"].setdefault(
+                key, evidence(url, origin, " / ".join(row["raw"] for row in package_candidates[:4]),
+                              "仅分包日期，待核"))
+            proof["package_candidates"] = package_candidates
     return result
 
 
-def merge_attachment(item, fields):
+def merge_attachment(item, fields, *, compare_dates=True):
     for key in FIELD_SCHEMA:
         proof = item["evidence"].get(key)
         attachment_proof = fields["evidence"].get(key)
+        if compare_dates and key in DATE_LABELS and proof and attachment_proof:
+            body_day, attachment_day = proof.get("date"), attachment_proof.get("date")
+            body_time, attachment_time = item.get(key), fields.get(key)
+            conflicting = (body_day and attachment_day and
+                           (body_day != attachment_day or body_time and attachment_time and body_time != attachment_time))
+            if conflicting or "不一致" in proof["status"] or "不一致" in attachment_proof["status"]:
+                sources = list(proof.get("sources", [proof]))
+                for source in attachment_proof.get("sources", [attachment_proof]):
+                    if source not in sources:
+                        sources.append(source)
+                result = evidence(proof["url"], proof["origin"],
+                                  " / ".join(source["raw"] for source in sources), "日期不一致，待核")
+                item[key] = None
+                item["evidence"][key] = dict(result, sources=sources)
+                continue
         if item.get(key) in (None, "", []) and fields.get(key) not in (None, "", []) and not (proof and "不一致" in proof["status"]):
             if proof and proof.get("date") and attachment_proof and proof["date"] != attachment_proof.get("date"):
                 continue
             item[key] = fields[key]
             if attachment_proof:
+                if proof and proof.get("package_candidates"):
+                    attachment_proof = dict(attachment_proof, package_candidates=proof["package_candidates"])
                 item["evidence"][key] = attachment_proof
         elif not proof and attachment_proof:
             item["evidence"][key] = attachment_proof
