@@ -5,7 +5,7 @@ from datetime import datetime, time, timedelta
 from hashlib import sha256
 from itertools import groupby
 from time import perf_counter
-from weakref import WeakValueDictionary
+from weakref import WeakKeyDictionary, WeakValueDictionary
 
 import coverage_audit as audit
 import runtime_observation as observation
@@ -15,6 +15,7 @@ from storage import TZ, connection, encode, now, stamp
 
 LOG = logging.getLogger("monitor")
 LOCKS = WeakValueDictionary()
+VERIFIED_HEADS = WeakKeyDictionary()
 LIVE_JOBS = set()
 TICK = timedelta(milliseconds=1)
 LAST_PAGE = "last_page"
@@ -421,6 +422,7 @@ async def advance(fetcher, key, channel, day, *, enqueue, on_close, write_state,
     query = (key, day.isoformat(), fingerprint(channel))
     lock = LOCKS.setdefault(query, asyncio.Lock())
     purpose = "latest" if live_job is not None else "backfill"
+    queued_at = perf_counter() if lock.locked() else None
     async with lock:
         with connection() as db:
             saved = scan_state(db, query)
@@ -437,16 +439,28 @@ async def advance(fetcher, key, channel, day, *, enqueue, on_close, write_state,
         last_read = None
         checks = []
         discoveries = []
+        validated_head = None
 
         async def read(page, action):
-            nonlocal last_read
+            nonlocal last_read, validated_head
             check_collection(fetcher)
+            if page == 1 and action == "head" and queued_at is not None and confirmed:
+                prior = VERIFIED_HEADS.get(lock)
+                if (prior and prior["at"] > queued_at and prior["generation"] == old_generation and
+                        prior["total"] == saved["total"] and prior["signature"] == anchor(head)):
+                    checks.append(dict(page=1, action="shared_head", total=prior["total"],
+                                       digest=audit.digest(prior["signature"])))
+                    observation.record(key, "pagination", "shared_head_pending_commit")
+                    return head, prior["done"], prior["total"]
             requested = perf_counter()
             try:
                 response = await dated_procurement_page(
                     fetcher, channel, page - 1, day_start(day), day_end(day), with_total=True)
                 last_read = stamp()
                 discoveries.append(response[0])
+                signature = anchor(response[0])
+                if page == 1:
+                    validated_head = dict(at=perf_counter(), signature=signature, done=response[1], total=response[2])
                 checks.append(dict(page=page, action=action, total=response[2],
                                    digest=audit.digest(anchor(response[0]))))
                 return response
@@ -629,7 +643,14 @@ async def advance(fetcher, key, channel, day, *, enqueue, on_close, write_state,
                             date=query[1], page=new_page, time=finished, restarted=reset)
                     write_state(db, key, update)
                 observation.record(key, "pagination", "apply_ms", round((perf_counter() - writing) * 1000), db=db)
-                return (scan["confirmed_page"], count), "", ""
+                observation.record(key, "pagination", "head_requests_avoided",
+                                   sum(entry["action"] == "shared_head" for entry in checks), db=db)
+                current_head = anchor(records if new_page == 1 else head) if validated_head else None
+            # A queued consumer may only use a head whose transaction actually committed.
+            if (validated_head and current_head == validated_head["signature"] and
+                    scan["total"] == validated_head["total"]):
+                VERIFIED_HEADS[lock] = dict(validated_head, generation=scan["generation"])
+            return (scan["confirmed_page"], count), "", ""
         except CollectionPaused:
             raise
         except Exception as exc:
