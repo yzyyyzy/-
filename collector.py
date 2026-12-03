@@ -5,7 +5,7 @@ import re
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from hashlib import sha256
-from urllib.parse import quote, unquote, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlsplit, urlunsplit
 
 import httpx
 import runtime_observation as observation
@@ -123,8 +123,8 @@ def buyer_from(text):
     return buyer
 
 
-def extract(html, row, region, body_selector=None):
-    soup = BeautifulSoup(html, "html.parser")
+def extract(html, row, region, body_selector=None, *, body=None):
+    soup = html if isinstance(html, BeautifulSoup) else BeautifulSoup(html, "html.parser")
     title_tag = soup.select_one(".c-article-title, .vT_detail_header h2, article h1, h1")
     headline = plain(title_tag.get_text() if title_tag else "")
     title = headline if headline and headline not in (
@@ -139,7 +139,7 @@ def extract(html, row, region, body_selector=None):
     if status_title and kind != "终止":
         status = "恢复" if "恢复" in status_title.groups() else "暂停"
         kind = "更正"
-    body = soup.select_one(body_selector) if body_selector else None
+    body = body if body is not None else soup.select_one(body_selector) if body_selector else None
     if body_selector and not body:
         raise ValueError("公告正文未加载")
     body = body or soup.select_one("#captured-announcement") or soup.select_one(
@@ -536,8 +536,10 @@ class Fetcher:
                 from playwright.async_api import TimeoutError
                 try:
                     await page.wait_for_function("""([selector, pattern]) => {
-                      const text = document.querySelector(selector)?.innerText || '';
-                      return text.trim().length >= 30 && new RegExp(pattern).test(text);
+                      return Array.from(document.querySelectorAll(selector)).some(node => {
+                        const text = node.innerText || '';
+                        return text.trim().length >= 30 && new RegExp(pattern).test(text);
+                      });
                     }""", arg=list(body_ready), timeout=9000)
                 except TimeoutError:
                     pass
@@ -1014,16 +1016,44 @@ FUJIAN_EVIDENCE = r"招标条件|项目基本情况|投标文件的递交|响应
 
 
 class FujianDetailUnavailable(ValueError):
-    pass
+    def __init__(self, message, reason="unknown_structure"):
+        super().__init__(message)
+        self.reason = reason
 
 
-def fujian_detail(html, row):
+def fujian_notice_id(url):
+    parts = urlsplit(url)
+    if parts.scheme != "https" or parts.netloc != "ggzyfw.fujian.gov.cn" or parts.path.rstrip("/") != "/business/detail":
+        return None
+    values = parse_qs(parts.query, keep_blank_values=True)
+    cid, category = values.get("cid", []), values.get("type", [])
+    if len(cid) == len(category) == 1 and re.fullmatch(r"[A-Za-z0-9-]+", cid[0]) and re.fullmatch(r"[A-Z]+", category[0]):
+        return category[0], cid[0]
+    return None
+
+
+def fujian_detail(html, row, final_url=None):
+    if final_url and url_for(row["url"], final_url) != url_for(row["url"], row["url"]):
+        identity = fujian_notice_id(row["url"])
+        if not identity or fujian_notice_id(final_url) != identity:
+            raise FujianDetailUnavailable("福建交易详情跳转后公告身份不同", "identity_mismatch")
     soup = BeautifulSoup(html, "html.parser")
-    body = soup.select_one(FUJIAN_BODY)
-    text = body.get_text(" ", strip=True) if body else ""
-    if len(text) < 30 or FUJIAN_NO_BODY.search(text) or not re.search(FUJIAN_EVIDENCE, text):
-        raise FujianDetailUnavailable("福建交易详情未取得有效公告正文")
-    item = extract(html, row, "福建", FUJIAN_BODY)
+    if soup.select_one("input[placeholder*='验证码']:not([type=hidden])"):
+        raise FujianDetailUnavailable("福建交易详情要求人工验证码", "access_restricted")
+    nodes = [(node, node.get_text(" ", strip=True)) for node in soup.select(FUJIAN_BODY)]
+    valid = [(node, text) for node, text in nodes
+             if len(text) >= 30 and not FUJIAN_NO_BODY.search(text) and re.search(FUJIAN_EVIDENCE, text)]
+    if not valid:
+        if any(FUJIAN_NO_BODY.search(text) for _, text in nodes):
+            raise FujianDetailUnavailable("福建交易公开详情未提供公告正文", "body_unavailable")
+        if any(node.get("aria-busy") == "true" for node, _ in nodes):
+            raise FujianDetailUnavailable("福建交易详情仍在加载", "loading")
+        reason = "unknown_structure" if any(len(text) >= 30 for _, text in nodes) else "portal_shell"
+        raise FujianDetailUnavailable("福建交易详情未取得有效公告正文", reason)
+    body, text = valid[0]
+    if any(other != text and body not in node.parents for node, other in valid[1:]):
+        raise FujianDetailUnavailable("福建交易出现多个不同正文容器", "unknown_structure")
+    item = extract(soup, row, "福建", body=body)
     if not item.get("number"):
         detail = body.find_parent(class_="business-detail")
         header = detail.get_text(" ", strip=True) if detail else ""
@@ -1038,14 +1068,25 @@ def same_fujian_notice(row, candidate):
         return False
     if row["published"][:10] != candidate["published"][:10] or row.get("kind") != candidate.get("kind"):
         return False
+    if norm(row.get("buyer")) and norm(candidate.get("buyer")) and norm(row["buyer"]) != norm(candidate["buyer"]):
+        return False
+    identity, candidate_identity = fujian_notice_id(row["url"]), fujian_notice_id(candidate["url"])
+    if identity and candidate_identity and identity != candidate_identity:
+        return False
     if norm(row.get("number")) and norm(candidate.get("number")):
-        return norm(row["number"]) == norm(candidate["number"])
+        if norm(row["number"]) != norm(candidate["number"]):
+            return False
+        return True
+    if identity and identity == candidate_identity:
+        return norm(row["title"]) == norm(candidate["title"])
     return (norm(row.get("title")) == norm(candidate.get("title"))
             and bool(norm(row.get("buyer"))) and norm(row["buyer"]) == norm(candidate.get("buyer")))
 
 
 async def recover_fujian_detail(fetcher, row, source):
-    if not row.get("published") or not (norm(row.get("number")) or norm(row.get("buyer"))):
+    identity = fujian_notice_id(row["url"])
+    legacy_evidence = norm(row.get("number")) or norm(row.get("buyer"))
+    if not row.get("published") or not (identity or legacy_evidence):
         return None
     date = datetime.fromisoformat(row["published"]).replace(hour=0, minute=0, second=0, microsecond=0)
     matches = {}
@@ -1063,11 +1104,15 @@ async def recover_fujian_detail(fetcher, row, source):
             url = candidate["url"]
             if url in tested or norm(candidate["title"]) != norm(row["title"]):
                 continue
+            if not legacy_evidence and fujian_notice_id(url) != identity:
+                continue
             tested.add(url)
-            html, _ = await fetcher.page(url, True, body_ready=(FUJIAN_BODY, FUJIAN_EVIDENCE))
+            html, final_url = await fetcher.page(url, True, body_ready=(FUJIAN_BODY, FUJIAN_EVIDENCE))
             try:
-                item = fujian_detail(html, candidate)
-            except FujianDetailUnavailable:
+                item = fujian_detail(html, candidate, final_url)
+            except FujianDetailUnavailable as exc:
+                if exc.reason == "access_restricted":
+                    raise
                 continue
             if same_fujian_notice(row, item):
                 matches[url] = item
@@ -1076,16 +1121,17 @@ async def recover_fujian_detail(fetcher, row, source):
 
 async def detail_body(fetcher, row, source, channel):
     if source["id"] == "fj-gg":
-        html, _ = await fetcher.page(row["url"], True, body_ready=(FUJIAN_BODY, FUJIAN_EVIDENCE))
+        html, final_url = await fetcher.page(row["url"], True, body_ready=(FUJIAN_BODY, FUJIAN_EVIDENCE))
         try:
-            item = fujian_detail(html, row)
+            item = fujian_detail(html, row, final_url)
             if not item["published"]:
                 raise FujianDetailUnavailable("福建交易详情未识别公告发布时间")
             return item
-        except FujianDetailUnavailable:
-            recovered = await recover_fujian_detail(fetcher, row, source)
-            if recovered is not None:
-                return recovered
+        except FujianDetailUnavailable as exc:
+            if exc.reason != "access_restricted" and row.get("_fujian_recovery", True):
+                recovered = await recover_fujian_detail(fetcher, row, source)
+                if recovered is not None:
+                    return recovered
             raise
     if source["id"] in ("zj-cg", "sh-cg", "cn-gg"):
         html, _ = await fetcher.page(row["url"], True, article_frame=True)

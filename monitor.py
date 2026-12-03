@@ -600,7 +600,11 @@ async def process_detail(fetcher, job, source, channel, config):
         if row.get("attachment_check"):
             await process_attachments(fetcher, job, row, config)
             return
-        item = await detail_body(fetcher, row, source, channel)
+        detail_row = row
+        if source["id"] == "fj-gg" and isinstance(job["attempts"], int):
+            # An unverified route stays retryable; cross-list searches are less frequent.
+            detail_row = dict(row, _fujian_recovery=job["attempts"] < 2 or job["attempts"] % 8 == 0)
+        item = await detail_body(fetcher, detail_row, source, channel)
         check_collection(fetcher)
         attachment_needed = needs_attachment_check(item)
         item.update(fetched_at=stamp(), parser_revision=PARSER_REVISION, list_first_seen=job["first_found"])
@@ -684,6 +688,8 @@ async def process_detail(fetcher, job, source, channel, config):
                        (stamp(now() + timedelta(seconds=retry)), str(exc)[:220], key, job["url"], job["data"]))
             failure = "body_unverified" if isinstance(exc, FujianDetailUnavailable) else failure_type(exc)
             observation.record(key, phase, failure, updated.rowcount, db=db)
+            if isinstance(exc, FujianDetailUnavailable):
+                observation.record(key, phase, f"fujian_{exc.reason}", updated.rowcount, db=db)
 
 
 def reuse_attachment_fields(item, previous):
