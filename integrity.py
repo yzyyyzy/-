@@ -130,7 +130,8 @@ def shadow_day(db, view, jobs, invalid, now, history_limit):
     progressed_ids = {job["id"] for job in jobs if job["confirmed_page"] or job["covered_until"]}
     return dict(result,
                 effective_coverage=union([part for part in view["timeline"] if part["state"] == "confirmed"]),
-                invalidated_coverage=union(invalid), unproven=union(pending),
+                invalidated_coverage=union(invalid), verification_pending=union(view.get('verification_pending', [])),
+                unproven=union(pending),
                 known_gaps=union([part for part in pending if part["state"] != "unknown"]),
                 evidence_insufficient=union([part for part in pending if part["state"] == "unknown"]),
                 without_compatible_task=union([part for part in pending if not part["job_ids"]]),
@@ -274,10 +275,10 @@ def channel_view(db, entry, saved, day, now, service, current, queues, outcomes,
     start, end = scan.day_start(day), min(scan.day_start(day + timedelta(days=1)), now)
     fingerprint = scan.fingerprint(channel) if capability["supported"] else None
     query = (key, day.isoformat(), fingerprint) if fingerprint else None
-    valid, invalid, _ = scan.daily_evidence(db, query, now) if query else ([], [], {})
+    valid, invalid, _, verification_pending = scan.daily_evidence(db, query, now) if query else ([], [], {}, [])
     checkpoint = scan.scan_state(db, query) if query else None
     jobs = day_jobs(db, key, day, start, end, fingerprint)
-    timeline = day_timeline(start, end, valid, invalid, jobs)
+    timeline = day_timeline(start, end, valid, [*invalid, *verification_pending], jobs)
     unconfirmed = [x for x in timeline if x["state"] != "confirmed"]
     known = [x for x in unconfirmed if x["state"] != "unknown"]
     known_ranges, _ = scan.coverage_intervals(known, start, end)
@@ -299,6 +300,7 @@ def channel_view(db, entry, saved, day, now, service, current, queues, outcomes,
                 capability=capability, coverage=coverage, earliest_gap=first,
                 continuous_through=(unconfirmed[0]["start"] if unconfirmed else scan.format_bound(end)) if valid else None,
                 timeline=timeline, review_pending=any(x["state"] == "review" for x in timeline),
+                verification_pending=[scan.interval(*span(part)) for part in verification_pending],
                 blocked=blocked, run_state=status, list_status=saved.get("status"), error=saved.get("error"),
                 blocked_reason=("共享福建省站会话待人工验证" if verification else saved.get("error") if blocked else None),
                 next_at=saved.get("next_at"), scheduler_ready=not next_at or next_at <= now,

@@ -57,9 +57,26 @@ def digest(value):
 
 
 def attempt(db, query, generation, started, finished, result, checks, error=""):
-    db.execute("""INSERT INTO dated_scan_attempts(channel,day,fingerprint,generation,started_at,
+    return db.execute("""INSERT INTO dated_scan_attempts(channel,day,fingerprint,generation,started_at,
         ended_at,result,checks,error) VALUES(?,?,?,?,?,?,?,?,?)""",
-               (*query, generation, started, finished, result, encode(checks), error))
+               (*query, generation, started, finished, result, encode(checks), error)).lastrowid
+
+
+RECHECK_PENDING_SQL = """a.result IN ('rechecking','rechecked')
+    AND julianday(a.started_at)<=julianday(?)
+    AND (a.result='rechecking' OR julianday(a.ended_at)>julianday(?))"""
+
+
+def pending_recheck(db, query, cutoff):
+    return db.execute(f"""SELECT a.id FROM dated_scan_attempts a
+        WHERE a.channel=? AND a.day=? AND a.fingerprint=? AND {RECHECK_PENDING_SQL}
+        ORDER BY a.id DESC LIMIT 1""", (*query, cutoff, cutoff)).fetchone()
+
+
+def close_recheck(db, identifier, finished):
+    if identifier is not None:
+        db.execute("""UPDATE dated_scan_attempts SET result='rechecked',ended_at=?
+            WHERE id=? AND result='rechecking'""", (finished, identifier))
 
 
 def save_round(db, query, scan):

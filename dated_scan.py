@@ -163,10 +163,12 @@ def daily_evidence(db, query, calculated_at):
     proofs = (coverage_evidence(row, calculated_at) for row in db.execute(
         """SELECT * FROM dated_list_coverage WHERE channel=? AND day=? AND fingerprint=?
         AND reason IN (?,?) AND confirmed_page>0""", (*query, LAST_PAGE, EMPTY)))
-    valid, invalid = [], []
+    rechecking = audit.pending_recheck(db, query, format_bound(calculated_at))
+    valid, invalid, pending = [], [], []
     for proof in filter(None, proofs):
-        (invalid if proof["generation"] in invalidations else valid).append(proof)
-    return valid, invalid, invalidations
+        target = invalid if proof["generation"] in invalidations else pending if rechecking else valid
+        target.append(proof)
+    return valid, invalid, invalidations, pending
 
 
 def coverage_detail(db, key, channel, day, calculated_at, *, source=None, before_attempt=None, before_round=None,
@@ -178,23 +180,26 @@ def coverage_detail(db, key, channel, day, calculated_at, *, source=None, before
     supported = enabled(key, channel)
     confirmed, unconfirmed, latest = [], [], None
     metadata = dict(review_pending=[], invalidations=[], rounds=[], attempts=[], reconciliation=None,
-                    next_attempt=None, next_round=None, latest_effective_completion=None)
+                    next_attempt=None, next_round=None, latest_effective_completion=None, verification_pending=[])
     query_hash = fingerprint(channel) if supported else None
     if supported:
         conditions = """channel=? AND fingerprint=? AND reason IN (?,?) AND confirmed_page>0"""
         args = (key, query_hash, LAST_PAGE, EMPTY)
         query = (key, day.isoformat(), query_hash)
-        valid, invalid, invalidations = daily_evidence(db, query, calculated_at)
+        valid, invalid, invalidations, pending = daily_evidence(db, query, calculated_at)
+        metadata["verification_pending"] = pending
         confirmed, unconfirmed = coverage_intervals(valid, start, end)
         cutoff = stamp(calculated_at + timedelta(seconds=1))[:19]
         latest = latest_coverage(db, conditions, args, cutoff, calculated_at)
         metadata.update(audit_detail(db, query, confirmed, unconfirmed, valid, invalid, invalidations,
-                                     source, before_attempt, before_round, after_article))
+                                     source, before_attempt, before_round, after_article, pending=pending))
         metadata["latest_effective_completion"] = latest_coverage(
-            db, conditions + """ AND NOT EXISTS (SELECT 1 FROM dated_coverage_invalidations i
+            db, conditions + f""" AND NOT EXISTS (SELECT 1 FROM dated_coverage_invalidations i
                 WHERE i.channel=c.channel AND i.day=c.day AND i.fingerprint=c.fingerprint
-                AND i.generation=c.generation AND julianday(i.detected_at)<=julianday(?))""",
-            (*args, format_bound(calculated_at)), cutoff, calculated_at)
+                AND i.generation=c.generation AND julianday(i.detected_at)<=julianday(?))
+                AND NOT EXISTS (SELECT 1 FROM dated_scan_attempts a WHERE a.channel=c.channel
+                AND a.day=c.day AND a.fingerprint=c.fingerprint AND {audit.RECHECK_PENDING_SQL})""",
+            (*args, *(format_bound(calculated_at),) * 3), cutoff, calculated_at)
     oldest = unconfirmed[0] if unconfirmed else None
     return dict(date=day.isoformat(), calculated_at=format_bound(calculated_at), target=interval(start, end),
                 evidence_supported=supported, confirmed=confirmed, unconfirmed=unconfirmed,
@@ -211,12 +216,12 @@ def latest_coverage(db, conditions, args, cutoff, calculated_at):
 
 
 def audit_detail(db, query, confirmed, unconfirmed, valid, invalid, invalidations, source, before_attempt, before_round,
-                 after_article):
-    pending = []
+                 after_article, *, pending=()):
+    review = []
     for gap in unconfirmed:
         left, right = covered_range(gap)
-        overlaps, _ = coverage_intervals(invalid, left, right)
-        pending.extend(dict(start=x["start"], end=x["end"]) for x in overlaps)
+        overlaps, _ = coverage_intervals((*invalid, *pending), left, right)
+        review.extend(dict(start=x["start"], end=x["end"]) for x in overlaps)
     rounds, next_round = audit.page(db, "dated_scan_rounds", "generation", query, before_round, 15)
     attempts, next_attempt = audit.page(db, "dated_scan_attempts", "id", query, before_attempt, 20)
     for attempt in attempts:
@@ -257,7 +262,7 @@ def audit_detail(db, query, confirmed, unconfirmed, valid, invalid, invalidation
             totals = [dict(membership[generation]) for generation in sorted({p["generation"] for p in tracked})]
             reconciliation = dict(**audit.processing_counts(db, query[0], source, members.values(), after_article),
                                   reported=totals)
-    return dict(review_pending=pending, invalidations=[dict(entry, evidence=[
+    return dict(review_pending=review, invalidations=[dict(entry, evidence=[
                     p for p in invalid if p["generation"] == generation])
                 for generation, entry in invalidations.items()], rounds=rounds, attempts=attempts,
                 next_attempt=next_attempt, next_round=next_round, reconciliation=reconciliation)
@@ -424,7 +429,18 @@ async def advance(fetcher, key, channel, day, *, enqueue, on_close, write_state,
     purpose = "latest" if live_job is not None else "backfill"
     queued_at = perf_counter() if lock.locked() else None
     async with lock:
-        with connection() as db:
+        with connection(read_only=True) as db:
+            saved = scan_state(db, query)
+            interrupted = audit.pending_recheck(db, query, format_bound(now()))
+        if interrupted:
+            # No committed outcome proves what the previous process saw.
+            with connection() as db:
+                db.execute("BEGIN IMMEDIATE")
+                current_time = format_bound(now())
+                audit.invalidate(db, query, saved["generation"], current_time, "上次覆盖复验未提交", current_time)
+                audit.close_recheck(db, interrupted["id"], current_time)
+                observation.record(key, "pagination", "interrupted_recheck_revoked", db=db)
+        with connection(read_only=True) as db:
             saved = scan_state(db, query)
             confirmed = saved["confirmed_page"] if saved else 0
             head = page_records(db, query, 1) if confirmed else []
@@ -511,6 +527,13 @@ async def advance(fetcher, key, channel, day, *, enqueue, on_close, write_state,
                     return 1, final_head, True
             return page, actual, False
 
+        recheck_id = None
+        if complete and (refresh or (through and datetime.fromisoformat(saved["observed_at"]) < through)):
+            check_collection(fetcher)
+            with connection() as db:
+                db.execute("BEGIN IMMEDIATE")
+                marked = format_bound(now())
+                recheck_id = audit.attempt(db, query, old_generation, marked, marked, "rechecking", [])
         try:
             if not confirmed:
                 records, complete, total = await read(1, "new")
@@ -648,6 +671,7 @@ async def advance(fetcher, key, channel, day, *, enqueue, on_close, write_state,
                 observation.record(key, "pagination", "head_requests_avoided",
                                    sum(entry["action"] == "shared_head" for entry in checks), db=db)
                 current_head = anchor(records if new_page == 1 else head) if validated_head else None
+                audit.close_recheck(db, recheck_id, format_bound(now()))
             # A queued consumer may only use a head whose transaction actually committed.
             if (validated_head and current_head == validated_head["signature"] and
                     scan["total"] == validated_head["total"]):
@@ -684,4 +708,6 @@ async def advance(fetcher, key, channel, day, *, enqueue, on_close, write_state,
                     audit.invalidate(db, query, old_generation, stamp(), error, retry)
                     if saved and saved["complete"]:
                         observation.record(key, "pagination", "coverage_revalidation_required", db=db)
+                if changed_since_saved or request_failed:
+                    audit.close_recheck(db, recheck_id, format_bound(now()))
             return None, error, retry
