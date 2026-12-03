@@ -60,6 +60,8 @@ class CoverageAuditTests(unittest.TestCase):
         async def run():
             for _ in pages:
                 await check()
+            self.assertEqual(self.detail()["confirmed"], [])
+            await check()
             with storage.connection() as db:
                 self.assertEqual(db.execute("SELECT count(*) FROM backfill_jobs").fetchone()[0], 0)
             self.assertEqual(self.detail()["reconciliation"]["expected"], 4)
@@ -87,7 +89,7 @@ class CoverageAuditTests(unittest.TestCase):
                 self.assertEqual(db.execute("SELECT count(*) FROM backfill_jobs").fetchone()[0], 1)
                 self.assertEqual(db.execute("SELECT count(*) FROM dated_list_coverage").fetchone()[0], 3)
             self.at += timedelta(minutes=2)
-            for index in range(4):
+            for index in range(5):
                 with storage.connection() as db:
                     job = db.execute("SELECT * FROM backfill_jobs").fetchone()
                 if index == 1:
@@ -134,7 +136,7 @@ class CoverageAuditTests(unittest.TestCase):
                 self.assertEqual(db.execute("SELECT count(*) FROM detail_jobs").fetchone()[0], 4)
                 self.assertEqual(db.execute("SELECT count(*) FROM backfill_jobs").fetchone()[0], 1)
             dated_scan.LOCKS.clear()
-            for _ in range(len(rows) - 1):
+            for _ in range(len(rows) - 1 + max(0, len(rows) - 3)):
                 await advance()
             self.assertEqual(len(self.detail()["confirmed"]), 1)
             self.assertEqual(self.detail()["reconciliation"]["expected"], len(rows))
@@ -167,7 +169,7 @@ class CoverageAuditTests(unittest.TestCase):
 
         async def run():
             fetcher = Fetcher()
-            for _ in range(7):
+            for _ in range(11):
                 await monitor.advance_dated(fetcher, DATED, self.channel, self.day)
             for index, row in enumerate(rows):
                 with storage.connection() as db:

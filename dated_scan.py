@@ -3,6 +3,8 @@ import json
 import logging
 from datetime import datetime, time, timedelta
 from hashlib import sha256
+from itertools import groupby
+from time import perf_counter
 from weakref import WeakValueDictionary
 
 import coverage_audit as audit
@@ -275,7 +277,10 @@ def pending_jobs(db, key, start, end, next_day, query_hash):
 
 
 def anchor(records):
-    return [(audit.source_id(row["url"]), row["published"]) for row in records]
+    # Tied announcements can be permuted inside a page. Crossing a page still changes its membership.
+    return [(published, sorted((audit.source_id(row["url"]), row.get("title", ""),
+                                row.get("number") or "", row.get("buyer") or "") for row in tied))
+            for published, tied in groupby(records, key=lambda row: row["published"])]
 
 
 def scan_state(db, query):
@@ -289,44 +294,63 @@ def page_records(db, query, page):
     return json.loads(row["records"]) if row else []
 
 
-def apply_pages(db, query, day, scan, channel, enqueue, on_close, live_job):
+def scan_windows(db, query, day, generation):
     key, day_text, query_hash = query
-    generation = scan["generation"]
-    confirmed = scan["confirmed_page"]
     jobs = db.execute("""SELECT j.*,d.generation,d.applied_page,d.covered_until
         FROM backfill_jobs j LEFT JOIN dated_job_days d
           ON d.job_id=j.id AND d.day=? AND d.fingerprint=?
         WHERE j.channel=? AND j.upper_bound>=? AND j.lower_bound<?
         AND coalesce(json_extract(j.cursor,'$.coverage_repair'),?)=?
         ORDER BY j.id""", (day_text, query_hash, key, stamp(day_start(day))[:19],
-                           stamp(day_start(day + timedelta(days=1)))[:19], query_hash, query_hash)).fetchall()
-    if not jobs:
-        return 0
-    pending = [(job, job["applied_page"] if job["generation"] == generation else 0, *window(job))
-               for job in jobs]
+                           stamp(day_start(day + timedelta(days=1)))[:19], query_hash, query_hash))
+    return [(job, job["applied_page"] if job["generation"] == generation else 0, *window(job)) for job in jobs]
+
+
+def queue_discoveries(db, key, pending, observations, channel, enqueue, live_job):
     candidates = {}
-    for page in range(min(applied for _, applied, _, _ in pending) + 1, confirmed + 1):
-        for row in page_records(db, query, page):
+    for page, rows in observations:
+        for row in rows:
             published = datetime.fromisoformat(row["published"])
             matching = [job for job, applied, lower, upper in pending
-                        if applied < page and lower <= published <= upper]
-            if matching and (item := dated_procurement_candidate(row, channel)):
-                if all(json.loads(job["cursor"]).get("coverage_repair") for job in matching):
-                    old = db.execute("SELECT data FROM notices WHERE url=? AND source=?",
-                                     (item["url"], key.rsplit("-", 1)[0])).fetchone()
-                    if old and json.loads(old["data"]).get("published") == item["published"]:
-                        continue
-                # Apply all windows together before a detail worker can see the result.
-                candidates[item["url"]] = (
-                    item, 0 if any(job_identity(job) == live_job or job_identity(job) in LIVE_JOBS
-                                   for job in matching) else 1,
-                    all(job["silent"] for job in matching))
+                        if (page is None or applied < page) and lower <= published <= upper]
+            if not matching or not (item := dated_procurement_candidate(row, channel)):
+                continue
+            if all(json.loads(job["cursor"]).get("coverage_repair") for job in matching):
+                old = db.execute("SELECT data FROM notices WHERE url=? AND source=?",
+                                 (item["url"], key.rsplit("-", 1)[0])).fetchone()
+                if old and json.loads(old["data"]).get("published") == item["published"]:
+                    continue
+            priority = 0 if any(job_identity(job) == live_job or job_identity(job) in LIVE_JOBS
+                                for job in matching) else 1
+            silent = all(job["silent"] for job in matching)
+            previous = candidates.get(item["url"])
+            if previous:
+                previous_item, old_priority, old_silent = previous
+                if published < datetime.fromisoformat(previous_item["published"]):
+                    item = previous_item
+                priority, silent = min(priority, old_priority), silent and old_silent
+            candidates[item["url"]] = item, priority, silent
     first_found = stamp()
     groups = {}
     for item, priority, silent in candidates.values():
         groups.setdefault((priority, silent), []).append(item)
     for (priority, silent), items in groups.items():
         enqueue(db, key, items, first_found, priority, silent=silent)
+    return sum(priority == 0 for _, priority, _ in candidates.values())
+
+
+def apply_pages(db, query, day, scan, channel, enqueue, on_close, live_job, discovered=()):
+    key, day_text, query_hash = query
+    generation = scan["generation"]
+    confirmed = scan["confirmed_page"]
+    pending = scan_windows(db, query, day, generation)
+    if not pending:
+        return 0
+    pages = ((page, page_records(db, query, page))
+             for page in range(min(applied for _, applied, _, _ in pending) + 1, confirmed + 1))
+    # Independently observed rows can become candidates without claiming a page checkpoint.
+    count = queue_discoveries(db, key, pending, (*((None, rows) for rows in discovered), *pages),
+                              channel, enqueue, live_job)
     for job, _, lower, upper in pending:
         covered = job["covered_until"]
         if scan["complete"]:
@@ -344,7 +368,7 @@ def apply_pages(db, query, day, scan, channel, enqueue, on_close, live_job):
     observation.record(key, "pagination", "extra_window_page_applications",
                        sum(confirmed - applied for _, applied, _, _ in pending) -
                        (confirmed - min(applied for _, applied, _, _ in pending)), db=db)
-    return sum(priority == 0 for _, priority, _ in candidates.values())
+    return count
 
 
 class ListChanged(ValueError):
@@ -372,14 +396,17 @@ async def advance(fetcher, key, channel, day, *, enqueue, on_close, write_state,
 
         last_read = None
         checks = []
+        discoveries = []
 
         async def read(page, action):
             nonlocal last_read
             check_collection(fetcher)
+            requested = perf_counter()
             try:
                 response = await dated_procurement_page(
                     fetcher, channel, page - 1, day_start(day), day_end(day), with_total=True)
                 last_read = stamp()
+                discoveries.append(response[0])
                 checks.append(dict(page=page, action=action, total=response[2],
                                    digest=audit.digest(anchor(response[0]))))
                 return response
@@ -388,73 +415,121 @@ async def advance(fetcher, key, channel, day, *, enqueue, on_close, write_state,
                 raise
             finally:
                 observation.record(key, "pagination", action)
+                observation.record(key, "pagination", "request_ms", round((perf_counter() - requested) * 1000))
                 LOG.info("政采列表请求 %s %s %s page=%s %s %s",
                          key, query[1], query[2][:12], page, purpose, action)
 
-        def verify(actual, expected):
-            if actual[2] != saved["total"] or anchor(actual[0]) != anchor(expected):
-                check = checks[-1]
-                check.update(expected_total=saved["total"], expected_digest=audit.digest(anchor(expected)))
-                raise ListChanged(f"第 {check['page']} 页列表锚点或总数变化，待重新校验")
+        def differs(actual, expected, total):
+            if actual[2] == total and anchor(actual[0]) == anchor(expected):
+                return False
+            checks[-1].update(expected_total=total, expected_digest=audit.digest(anchor(expected)))
+            return True
+
+        def verify(actual, expected, total):
+            if differs(actual, expected, total):
+                raise ListChanged(f"第 {checks[-1]['page']} 页列表锚点或总数变化，待重新校验")
 
         new_page = None
         refreshed = False
         complete = bool(confirmed and saved["complete"])
         reset = False
+        rebased = False
         checked = False
+        drift = None
+        reason = "列表页锚点或总数变化，待重新校验"
         sweep_started = round_row["sweep_started"] if round_row else None
         next_middle = round_row["next_middle"] if round_row else 2
         observed = None
+        verifying = bool(confirmed and not complete and sweep_started)
+        starting_verification = False
+        finishing_verification = False
+
+        async def after_prefix(prefix, prefix_total):
+            page = confirmed + 1
+            actual = await read(page, "new")
+            if actual[2] != prefix_total or not actual[0]:
+                raise ListChanged("列表总数变化或续页为空，待重新校验")
+            if actual[1]:
+                final_head = await read(1, "finish")
+                if differs(final_head, prefix, prefix_total):
+                    return 1, final_head, True
+            return page, actual, False
+
         try:
             if not confirmed:
                 records, complete, total = await read(1, "new")
                 new_page = 1
-            elif refresh or (complete and through and datetime.fromisoformat(saved["observed_at"]) < through):
+            elif verifying or refresh or (complete and through and datetime.fromisoformat(saved["observed_at"]) < through):
                 actual = await read(1, "head")
                 checked = True
-                if actual[2] != saved["total"] or anchor(actual[0]) != anchor(head):
+                changed = differs(actual, head, saved["total"])
+                same_prefix = confirmed == 1 and not complete and anchor(actual[0]) == anchor(head) and not actual[1]
+                if same_prefix and (changed or live_job is not None):
+                    drift = list(checks) if changed else None
+                    new_page, (records, complete, total), reset = await after_prefix(actual[0], actual[2])
+                    rebased = changed and not reset
+                elif changed:
                     records, complete, total = actual
-                    new_page = 1
-                    reset = True
-                    checks[-1].update(expected_total=saved["total"], expected_digest=audit.digest(anchor(head)))
-                    changed = "第 1 页列表锚点或总数变化，待重新校验"
-                    check_collection(fetcher)
-                    with connection() as db:
-                        db.execute("BEGIN IMMEDIATE")
-                        audit.save_round(db, query, saved)
-                        audit.invalidate(db, query, old_generation, last_read, changed, last_read)
-                        audit.attempt(db, query, old_generation, started, last_read, "changed", checks, changed)
-                elif complete:
+                    new_page, reset = 1, True
+                elif complete or verifying:
                     sweep_started = sweep_started or started
                     if confirmed > 1:
-                        verify(await read(confirmed, "tail"), tail)
-                    if next_middle < confirmed:
+                        verify(await read(confirmed, "tail"), tail, saved["total"])
+                    middle_limit = confirmed - int(verifying)
+                    if next_middle < middle_limit:
                         with connection(read_only=True) as db:
                             middle = page_records(db, query, next_middle)
-                        verify(await read(next_middle, "middle"), middle)
+                        verify(await read(next_middle, "middle"), middle, saved["total"])
                         next_middle += 1
-                    if next_middle >= confirmed:
+                    if next_middle >= middle_limit:
                         observed = sweep_started
                         refreshed = observed > saved["observed_at"] or not (round_row and round_row["membership_at"])
+                        finishing_verification = verifying
                         sweep_started, next_middle = None, 2
             elif not complete:
-                verify(await read(confirmed, "anchor"), tail)
-                records, complete, total = await read(confirmed + 1, "new")
-                if total != saved["total"] or not records:
-                    raise ListChanged("列表总数变化或续页为空，待重新校验")
-                new_page = confirmed + 1
-                if complete:
-                    verify(await read(1, "finish"), head)
+                actual = await read(confirmed, "anchor")
+                changed = differs(actual, tail, saved["total"])
+                same_prefix = confirmed == 1 and anchor(actual[0]) == anchor(head) and not actual[1]
+                if changed and not same_prefix:
+                    drift = list(checks)
+                    if confirmed != 1:
+                        # The continuation budget has not been used. Start from a real page 1.
+                        try:
+                            actual = await read(1, "restart_head")
+                        except CollectionPaused:
+                            raise
+                        except Exception as exc:
+                            raise ListChanged(reason) from exc
+                    records, complete, total = actual
+                    new_page, reset = 1, True
+                else:
+                    drift = list(checks) if changed else None
+                    new_page, (records, complete, total), reset = await after_prefix(
+                        actual[0] if same_prefix else head, actual[2])
+                    rebased = changed and not reset
 
+            # Four or more pages leave at least one interior page outside the final anchor/new/head checks.
+            starting_verification = bool(new_page and new_page > 3 and complete)
+            if starting_verification:
+                complete = False
+                sweep_started, next_middle = started, 2
             check_collection(fetcher)
             with connection() as db:
                 db.execute("BEGIN IMMEDIATE")
+                writing = perf_counter()
                 if new_page and new_page > 1:
                     seen = {audit.source_id(row["url"]) for page in db.execute("""SELECT records FROM dated_list_pages
                         WHERE channel=? AND day=? AND fingerprint=?""", query) for row in json.loads(page["records"])}
                     if seen.intersection(audit.source_id(row["url"]) for row in records):
                         raise ListChanged("列表续页重复返回公告，待重新校验")
                 finished = stamp()
+                if reset:
+                    audit.save_round(db, query, saved)
+                    audit.invalidate(db, query, old_generation, finished, reason, finished)
+                    audit.attempt(db, query, old_generation, started, finished, "changed", drift or checks, reason)
+                    observation.record(key, "pagination", "restart_reused_head", db=db)
+                if rebased:
+                    observation.record(key, "pagination", "verified_prefix_continued", db=db)
                 if new_page == 1:
                     db.execute("DELETE FROM dated_list_pages WHERE channel=? AND day=? AND fingerprint=?", query)
                     db.execute("""INSERT INTO dated_list_scans(channel,day,fingerprint,generation,observed_at,
@@ -465,12 +540,13 @@ async def advance(fetcher, key, channel, day, *, enqueue, on_close, write_state,
                                (*query, (saved["generation"] if saved else 0) + 1, started, total, complete, finished))
                     audit.replacement(db, query, old_generation + 1)
                 elif new_page:
-                    db.execute("""UPDATE dated_list_scans SET confirmed_page=?,complete=?,last_read=?
-                        WHERE channel=? AND day=? AND fingerprint=?""", (new_page, complete, finished, *query))
+                    db.execute("""UPDATE dated_list_scans SET confirmed_page=?,complete=?,last_read=?,total=?
+                        WHERE channel=? AND day=? AND fingerprint=?""", (new_page, complete, finished, total, *query))
                 elif checked:
-                    db.execute("""UPDATE dated_list_scans SET last_read=?,observed_at=?
+                    db.execute("""UPDATE dated_list_scans SET last_read=?,observed_at=?,complete=?
                         WHERE channel=? AND day=? AND fingerprint=?""",
-                               (finished, observed if refreshed else saved["observed_at"], *query))
+                               (finished, observed if refreshed else saved["observed_at"],
+                                int(complete or finishing_verification), *query))
                 if new_page:
                     db.execute("INSERT INTO dated_list_pages VALUES(?,?,?,?,?)", (*query, new_page, encode(records)))
                     observation.record(key, purpose, "page_checkpoint", db=db)
@@ -483,7 +559,7 @@ async def advance(fetcher, key, channel, day, *, enqueue, on_close, write_state,
                     audit.attempt(db, query, scan["generation"], started, finished,
                                   "complete" if scan["complete"] and (new_page or refreshed) else
                                   "checked" if checked and not reset else "advanced", checks)
-                if checked and not reset and complete:
+                if starting_verification or (checked and not reset and (complete or verifying)):
                     db.execute("""UPDATE dated_scan_rounds SET sweep_started=?,next_middle=?
                         WHERE channel=? AND day=? AND fingerprint=? AND generation=?""",
                                (sweep_started, next_middle, *query, scan["generation"]))
@@ -497,13 +573,15 @@ async def advance(fetcher, key, channel, day, *, enqueue, on_close, write_state,
                         audit.snapshot_membership(db, query, scan["generation"], finished, (
                             row for page in range(1, scan["confirmed_page"] + 1)
                             for row in page_records(db, query, page) if dated_procurement_candidate(row, channel)))
-                count = apply_pages(db, query, day, scan, channel, enqueue, on_close, live_job)
+                extras = discoveries if reset else ()
+                count = apply_pages(db, query, day, scan, channel, enqueue, on_close, live_job, extras)
                 if new_page or checked:
                     update = {"last_list" if live_job is not None else "last_backfill_list": finished}
                     if new_page and live_job is None:
                         update["last_backfill_progress"] = dict(
                             date=query[1], page=new_page, time=finished, restarted=reset)
                     write_state(db, key, update)
+                observation.record(key, "pagination", "apply_ms", round((perf_counter() - writing) * 1000), db=db)
                 return (scan["confirmed_page"], count), "", ""
         except CollectionPaused:
             raise
@@ -525,6 +603,9 @@ async def advance(fetcher, key, channel, day, *, enqueue, on_close, write_state,
                 audit.attempt(db, query, old_generation, started, stamp(),
                               "changed" if isinstance(exc, ListChanged) else "failed", checks, error)
                 if isinstance(exc, ListChanged):
+                    windows = scan_windows(db, query, day, old_generation)
+                    queue_discoveries(db, key, windows, ((None, rows) for rows in discoveries),
+                                      channel, enqueue, live_job)
                     observation.record(key, "pagination", "anchor_changed_no_progress", db=db)
                     audit.save_round(db, query, saved)
                     audit.invalidate(db, query, old_generation, stamp(), error, retry)
