@@ -179,11 +179,13 @@ def enqueue(db, key, rows, first_found, priority, *, silent=False):
         if old:
             previous = json.loads(old["data"])
             unchanged = same_release(row, previous)
-            if (previous.get("parser_revision") == PARSER_REVISION and unchanged and
-                    previous.get("fetched_at", "") >= stamp(datetime.fromisoformat(first_found) - timedelta(hours=1))):
-                observation.record(key, observation.phase_for_detail(priority), "reused", db=db)
-                continue
-            if unchanged:
+            classify_live = (not silent and priority < 2 and previous.get("pending_first_notice") == "silent" and
+                             row.get("published") and row["published"] == previous.get("published"))
+            if not classify_live and unchanged:
+                if (previous.get("parser_revision") == PARSER_REVISION and
+                        previous.get("fetched_at", "") >= stamp(datetime.fromisoformat(first_found) - timedelta(hours=1))):
+                    observation.record(key, observation.phase_for_detail(priority), "reused", db=db)
+                    continue
                 job_priority = 2
         data = dict(row, silent=silent)
         if waiting:
@@ -606,7 +608,12 @@ async def share_detail_work(key, work, channel, phase):
     pending = DETAIL_INFLIGHT.get(key)
     if pending is not None:
         observation.record(channel, phase, "inflight_reused")
-        return await asyncio.shield(pending)
+        try:
+            return await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling() or not pending.cancelled():
+                raise
+            return await work()
     task = asyncio.create_task(work())
     DETAIL_INFLIGHT[key] = task
     try:
@@ -674,7 +681,10 @@ async def process_detail(fetcher, job, source, channel, config):
             if source["id"] == "fj-gg":
                 db.execute("DELETE FROM fujian_link_reviews WHERE url=? AND correct_url IS NULL", (item["url"],))
             silent = upgraded or row.get("silent", False) or initial_history or bool(existing_bad)
-            ingest(db, item, source["id"], silent, tuple(targets(config)))
+            first_intent = "silent" if silent else None
+            if not silent and job["priority"] < 2 and published >= baseline:
+                first_intent = "live"
+            ingest(db, item, source["id"], silent, tuple(targets(config)), first_intent=first_intent)
             observation.record(key, phase, "completed", db=db)
             observation.latency(key, "discovery_to_body", job["first_found"], item["ingested_at"], db=db)
             if old:

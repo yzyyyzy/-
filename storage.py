@@ -368,8 +368,31 @@ def business_changes(previous, current):
     return changes
 
 
-def ingest(db, item, source, silent=False, destinations=(), *, enrichment=False):
+def pending_first_notice(db, item, current, project_id, subscribed, intent, event):
+    if (intent == "live" and subscribed and current["url"] == item["url"] and
+            current.get("published") == item.get("published") and current["kind"] == item["kind"] and
+            not db.execute("SELECT 1 FROM events WHERE project_id=? AND kind!='截止预警' LIMIT 1",
+                           (project_id,)).fetchone()):
+        return event or "新标讯"
+    return event
+
+
+def ingest(db, item, source, silent=False, destinations=(), *, enrichment=False, first_intent=None):
     old_notice = db.execute("SELECT * FROM notices WHERE url=?", (item["url"],)).fetchone()
+    pending = None
+    item.pop("pending_first_notice", None)
+    if old_notice and old_notice["source"] == source:
+        previous_notice = json.loads(old_notice["data"])
+        if (previous_notice.get("published") == item.get("published") and
+                previous_notice.get("kind") == item.get("kind") and
+                all(not norm(previous_notice.get(field)) or not norm(item.get(field)) or
+                    norm(previous_notice[field]) == norm(item[field]) for field in ("number", "buyer", "package"))):
+            pending = previous_notice.get("pending_first_notice")
+    if pending:
+        if first_intent == "live":
+            pending = "live"
+        item["pending_first_notice"] = pending
+    deliver_pending = pending if first_intent == "live" or enrichment else None
     signature = {key: semantic(key, item.get(key)) for key in
                  ("title", "buyer", "number", "package", "region", "correction", *FIELDS, *TIMES)}
     deadline_proof = item.get("evidence", {}).get("deadline", {})
@@ -378,7 +401,7 @@ def ingest(db, item, source, silent=False, destinations=(), *, enrichment=False)
     fingerprint = hashlib.sha256(encode(signature).encode()).hexdigest()
     same_notice = bool(old_notice and old_notice["fingerprint"] == fingerprint)
     if same_notice:
-        project = db.execute("SELECT data FROM projects WHERE id=?", (old_notice["project_id"],)).fetchone()
+        project = db.execute("SELECT data,subscribed FROM projects WHERE id=?", (old_notice["project_id"],)).fetchone()
         current = json.loads(project["data"])
         order = publication_order(item, current)
         # A later publication can confirm previously withheld values without changing the notice hash.
@@ -389,6 +412,10 @@ def ingest(db, item, source, silent=False, destinations=(), *, enrichment=False)
     reconsider_deadline = same_notice and bool(current.get("evidence", {}).get("deadline_hold")) and (
         order == 1 or enrichment)
     if same_notice and not confirms_revision and not reconsider_deadline:
+        if (deliver_pending and project["subscribed"] and matches(current, rule(db)) and
+                pending_first_notice(db, item, current, old_notice["project_id"], True, deliver_pending, None)):
+            emit(db, old_notice["project_id"], "新标讯", {**current, "changes": {}, "source_url": item["url"]}, destinations)
+            item.pop("pending_first_notice", None)
         db.execute("UPDATE notices SET data=? WHERE url=?", (encode(item), item["url"]))
         if current["url"] == item["url"]:
             current.pop("link_review", None)
@@ -449,6 +476,8 @@ def ingest(db, item, source, silent=False, destinations=(), *, enrichment=False)
                                 (key, encode(merged), subscribed, time, time)).lastrowid
         changes = {}
         event = "新标讯"
+        if first_intent and (silent or not subscribed):
+            item["pending_first_notice"] = first_intent
     else:
         previous_project = json.loads(project["data"])
         prior = restore_held_deadline(previous_project)
@@ -572,14 +601,19 @@ def ingest(db, item, source, silent=False, destinations=(), *, enrichment=False)
         if reminder_terms(previous_project, project["subscribed"], clock) != reminder_terms(merged, subscribed, clock):
             reconcile_reminder_deliveries(db, clock=clock, project_id=project_id, project_data=merged,
                                           subscribed=subscribed)
+    send_event = event if subscribed and not silent else None
+    if deliver_pending:
+        send_event = pending_first_notice(db, item, merged, project_id, subscribed, deliver_pending, send_event)
+    if send_event:
+        item.pop("pending_first_notice", None)
     db.execute("""INSERT INTO notices VALUES(?,?,?,?,?,?) ON CONFLICT(url) DO UPDATE SET
                fingerprint=excluded.fingerprint,data=excluded.data""",
                (item["url"], project_id, source, fingerprint, encode(item), time))
     if project is None or old_notice or not history:
         db.execute("INSERT INTO versions(project_id,url,data,time) VALUES(?,?,?,?)",
                    (project_id, item["url"], encode(item), time))
-    if event and subscribed and not silent:
-        emit(db, project_id, event, {**merged, "changes": changes, "source_url": item["url"]}, destinations)
+    if send_event:
+        emit(db, project_id, send_event, {**merged, "changes": changes, "source_url": item["url"]}, destinations)
     return project_id
 
 
