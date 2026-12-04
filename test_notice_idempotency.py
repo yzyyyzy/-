@@ -253,3 +253,32 @@ with patch.object(monitor, 'fetch_detail_work', crash):
         with ThreadPoolExecutor(2) as pool:
             list(pool.map(write, (first, second)))
         self.assertEqual(self.new_urls(), [self.first["url"]])
+
+    def test_n_body_revision_can_first_match_and_change_project_together(self):
+        self.rule(minimum=50000, unknown_budget=False)
+        p = self.put(self.first)
+        other = notice("late-revision", budget=30000, published="2026-12-03T11:30:00+08:00")
+        self.assertEqual(self.put(other, first_intent="live"), p)
+        self.assertEqual(self.new_urls(), [self.first["url"]])
+        revised = dict(other, budget=90000)
+        self.assertEqual(self.put(revised, first_intent="live"), p)
+        expected = [("新标讯", self.first["url"]), ("项目变更", other["url"]), ("新标讯", other["url"])]
+        self.assertEqual([(r[2], r[3]) for r in self.events()], expected)
+        self.put(revised)
+        self.assertEqual([(r[2], r[3]) for r in self.events()], expected)
+
+    def test_o_query_normalization_does_not_alias_other_notices(self):
+        links = (
+            "https://elsewhere.example.org/jyxxzcgg/123?cExt=a",
+            "https://elsewhere.example.org/jyxxzcgg/123?cExt=b",
+            "https://ljsca.shggzy.com/jyxxzcgg/123?cExt=a",
+            "https://ljsca.shggzy.com/jyxxzcgg/123?cExt=b",
+            "https://ljsca.shggzy.com/jyxxzcgg/1234?cExt=b",
+            "https://ljsca.shggzy.com/other/123?cExt=a",
+            "https://ljsca.shggzy.com/other/123?cExt=b",
+        )
+        projects = {self.put(dict(self.first, url=link)) for link in links}
+        self.assertEqual(len(projects), 1)
+        self.assertEqual(self.new_urls(), [link for i, link in enumerate(links) if i != 3])
+        with storage.connection(read_only=True) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM notices").fetchone()[0], len(links))

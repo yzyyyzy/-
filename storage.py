@@ -612,9 +612,9 @@ def ingest(db, item, source, silent=False, destinations=(), *, enrichment=False,
         if intent:
             item["pending_first_notice"] = intent
     send_event = event if subscribed and not silent else None
-    if send_event is None and first_notice_due(item, criteria, silent=silent, enrichment=enrichment):
-        send_event = "新标讯"
-    if send_event in ("新标讯", "采购阶段更新"):
+    send_first = (send_event != "采购阶段更新"
+                  and first_notice_due(item, criteria, silent=silent, enrichment=enrichment))
+    if send_first or send_event == "采购阶段更新":
         item.pop("pending_first_notice", None)
     db.execute("""INSERT INTO notices VALUES(?,?,?,?,?,?) ON CONFLICT(url) DO UPDATE SET
                fingerprint=excluded.fingerprint,data=excluded.data""",
@@ -623,9 +623,9 @@ def ingest(db, item, source, silent=False, destinations=(), *, enrichment=False,
         db.execute("INSERT INTO versions(project_id,url,data,time) VALUES(?,?,?,?)",
                    (project_id, item["url"], encode(item), time))
     if send_event:
-        event_item = item if send_event == "新标讯" else merged
-        emit(db, project_id, send_event,
-             {**event_item, "changes": {} if send_event == "新标讯" else changes, "source_url": item["url"]}, destinations)
+        emit(db, project_id, send_event, {**merged, "changes": changes, "source_url": item["url"]}, destinations)
+    if send_first:
+        emit(db, project_id, "新标讯", {**item, "changes": {}, "source_url": item["url"]}, destinations)
     return project_id
 
 
