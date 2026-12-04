@@ -210,8 +210,21 @@ def matches(item, criteria):
 
 def emit(db, project_id, kind, data, destinations, key=None):
     time = stamp()
-    cursor = db.execute("INSERT OR IGNORE INTO events(project_id,kind,data,time,event_key) VALUES(?,?,?,?,?)",
-                        (project_id, kind, encode(data), time, key))
+    source_url = data.get("source_url")
+    if kind == "新标讯" and source_url:
+        # Shanghai's list and detail queue already recognize this numeric path.
+        shanghai = re.fullmatch(r"(https?://ljsca\.shggzy\.com/jyxxzcgg/[0-9]+)(?:\?[^#]*)?", source_url)
+        notice_url = shanghai[1] if shanghai else source_url
+        key = "notice:first:" + notice_url
+        variants = notice_url + "[?]*" if shanghai else None
+        cursor = db.execute("""INSERT OR IGNORE INTO events(project_id,kind,data,time,event_key)
+            SELECT ?,?,?,?,? WHERE NOT EXISTS (
+                SELECT 1 FROM events WHERE kind IN ('新标讯','采购阶段更新')
+                  AND (json_extract(data,'$.source_url')=? OR json_extract(data,'$.source_url') GLOB ?)
+            )""", (project_id, kind, encode(data), time, key, notice_url, variants))
+    else:
+        cursor = db.execute("INSERT OR IGNORE INTO events(project_id,kind,data,time,event_key) VALUES(?,?,?,?,?)",
+                            (project_id, kind, encode(data), time, key))
     if cursor.rowcount:
         db.executemany("INSERT INTO deliveries(event_id,channel,next_try) VALUES(?,?,?)",
                        [(cursor.lastrowid, channel, time) for channel in destinations])
@@ -368,20 +381,18 @@ def business_changes(previous, current):
     return changes
 
 
-def pending_first_notice(db, item, current, project_id, subscribed, intent, event):
-    if (intent == "live" and subscribed and current["url"] == item["url"] and
-            current.get("published") == item.get("published") and current["kind"] == item["kind"] and
-            not db.execute("SELECT 1 FROM events WHERE project_id=? AND kind!='截止预警' LIMIT 1",
-                           (project_id,)).fetchone()):
-        return event or "新标讯"
-    return event
+def first_notice_due(item, criteria, *, silent, enrichment):
+    return (item.get("pending_first_notice") == "live" and (not silent or enrichment)
+            and matches(item, criteria))
 
 
 def ingest(db, item, source, silent=False, destinations=(), *, enrichment=False, first_intent=None):
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
     old_notice = db.execute("SELECT * FROM notices WHERE url=?", (item["url"],)).fetchone()
     pending = None
     item.pop("pending_first_notice", None)
-    if old_notice and old_notice["source"] == source:
+    if old_notice:
         previous_notice = json.loads(old_notice["data"])
         if (previous_notice.get("published") == item.get("published") and
                 previous_notice.get("kind") == item.get("kind") and
@@ -392,7 +403,7 @@ def ingest(db, item, source, silent=False, destinations=(), *, enrichment=False,
         if first_intent == "live":
             pending = "live"
         item["pending_first_notice"] = pending
-    deliver_pending = pending if first_intent == "live" or enrichment else None
+    criteria = rule(db)
     signature = {key: semantic(key, item.get(key)) for key in
                  ("title", "buyer", "number", "package", "region", "correction", *FIELDS, *TIMES)}
     deadline_proof = item.get("evidence", {}).get("deadline", {})
@@ -412,10 +423,9 @@ def ingest(db, item, source, silent=False, destinations=(), *, enrichment=False,
     reconsider_deadline = same_notice and bool(current.get("evidence", {}).get("deadline_hold")) and (
         order == 1 or enrichment)
     if same_notice and not confirms_revision and not reconsider_deadline:
-        if (deliver_pending and project["subscribed"] and matches(current, rule(db)) and
-                pending_first_notice(db, item, current, old_notice["project_id"], True, deliver_pending, None)):
-            emit(db, old_notice["project_id"], "新标讯", {**current, "changes": {}, "source_url": item["url"]}, destinations)
+        if first_notice_due(item, criteria, silent=silent, enrichment=enrichment):
             item.pop("pending_first_notice", None)
+            emit(db, old_notice["project_id"], "新标讯", {**item, "changes": {}, "source_url": item["url"]}, destinations)
         db.execute("UPDATE notices SET data=? WHERE url=?", (encode(item), item["url"]))
         if current["url"] == item["url"]:
             current.pop("link_review", None)
@@ -464,7 +474,7 @@ def ingest(db, item, source, silent=False, destinations=(), *, enrichment=False,
             db.execute("DELETE FROM projects WHERE id=?", (project["id"],))
             project = exact
     time = stamp()
-    current_match = matches(item, rule(db))
+    current_match = matches(item, criteria)
     if project is None:
         merged = dict(item)
         merged["evidence"] = dict(item.get("evidence", {}))
@@ -475,9 +485,7 @@ def ingest(db, item, source, silent=False, destinations=(), *, enrichment=False,
         project_id = db.execute("INSERT INTO projects(identity,data,subscribed,first_seen,updated) VALUES(?,?,?,?,?)",
                                 (key, encode(merged), subscribed, time, time)).lastrowid
         changes = {}
-        event = "新标讯"
-        if first_intent and (silent or not subscribed):
-            item["pending_first_notice"] = first_intent
+        event = None
     else:
         previous_project = json.loads(project["data"])
         prior = restore_held_deadline(previous_project)
@@ -579,7 +587,7 @@ def ingest(db, item, source, silent=False, destinations=(), *, enrichment=False,
             if order == 1 or (not stale and item.get("published_precision") == "time"):
                 merged.update(published=item["published"],
                               published_precision=item.get("published_precision") or merged.get("published_precision"))
-        subscribed = matches(merged, rule(db)) or (correction and bool(project["subscribed"]))
+        subscribed = matches(merged, criteria) or (correction and bool(project["subscribed"]))
         stage_changed = stage_change and merged["kind"] != prior["kind"]
         if stage_changed and merged.get("number") and merged.get("buyer"):
             new_key = identity(merged)
@@ -589,8 +597,6 @@ def ingest(db, item, source, silent=False, destinations=(), *, enrichment=False,
         if stage_changed:
             changes["公告阶段"] = [prior["kind"], merged["kind"]]
         event = "采购阶段更新" if stage_changed else "项目变更" if changes else None
-        if not project["subscribed"] and subscribed and (enrichment or not event):
-            event = "新标讯"
         if enrichment and project["subscribed"]:
             event = None
         if review:
@@ -601,10 +607,14 @@ def ingest(db, item, source, silent=False, destinations=(), *, enrichment=False,
         if reminder_terms(previous_project, project["subscribed"], clock) != reminder_terms(merged, subscribed, clock):
             reconcile_reminder_deliveries(db, clock=clock, project_id=project_id, project_data=merged,
                                           subscribed=subscribed)
+    if not old_notice and (project is None or item["kind"] not in ("更正", "终止")):
+        intent = first_intent if silent else "live"
+        if intent:
+            item["pending_first_notice"] = intent
     send_event = event if subscribed and not silent else None
-    if deliver_pending:
-        send_event = pending_first_notice(db, item, merged, project_id, subscribed, deliver_pending, send_event)
-    if send_event:
+    if send_event is None and first_notice_due(item, criteria, silent=silent, enrichment=enrichment):
+        send_event = "新标讯"
+    if send_event in ("新标讯", "采购阶段更新"):
         item.pop("pending_first_notice", None)
     db.execute("""INSERT INTO notices VALUES(?,?,?,?,?,?) ON CONFLICT(url) DO UPDATE SET
                fingerprint=excluded.fingerprint,data=excluded.data""",
@@ -613,7 +623,9 @@ def ingest(db, item, source, silent=False, destinations=(), *, enrichment=False,
         db.execute("INSERT INTO versions(project_id,url,data,time) VALUES(?,?,?,?)",
                    (project_id, item["url"], encode(item), time))
     if send_event:
-        emit(db, project_id, send_event, {**merged, "changes": changes, "source_url": item["url"]}, destinations)
+        event_item = item if send_event == "新标讯" else merged
+        emit(db, project_id, send_event,
+             {**event_item, "changes": {} if send_event == "新标讯" else changes, "source_url": item["url"]}, destinations)
     return project_id
 
 

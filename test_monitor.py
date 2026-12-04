@@ -735,7 +735,10 @@ class FlowTests(unittest.TestCase):
             ingest(db, notice("update", title="更正公告", kind="更正", content="", buyer="", number="",
                               related=[notice("a")["url"]], deadline=changed, budget=None,
                               published="2026-11-29T09:00:00+08:00"), "zj")
-            self.assertEqual(db.execute("SELECT count(*) FROM events WHERE project_id=?", (project,)).fetchone()[0], 2)
+            self.assertEqual([tuple(row) for row in db.execute(
+                "SELECT kind,json_extract(data,'$.source_url') FROM events WHERE project_id=? ORDER BY id", (project,))],
+                [("新标讯", notice("a")["url"]), ("新标讯", notice("b")["url"]),
+                 ("项目变更", notice("update")["url"])])
             change = json.loads(db.execute("SELECT data FROM events ORDER BY id DESC LIMIT 1").fetchone()[0])
             self.assertEqual(change["changes"]["递交截止"], [notice("a")["deadline"], changed])
             reminders(db, (), datetime.fromisoformat(changed) - timedelta(days=2))
@@ -1177,15 +1180,18 @@ class FlowTests(unittest.TestCase):
         with connection() as db:
             original = notice("original", content="采购：消防装备", budget=None)
             project_id = ingest(db, original, "zj")
-            ingest(db, notice("republished", content="转载版本描述不同", budget=300_000), "second")
-            self.assertEqual(db.execute("SELECT count(*) FROM events").fetchone()[0], 1)
+            mirror = notice("republished", content="转载版本描述不同", budget=300_000)
+            self.assertEqual(ingest(db, mirror, "second"), project_id)
+            expected = [("新标讯", original["url"]), ("新标讯", mirror["url"])]
+            events = "SELECT kind,json_extract(data,'$.source_url') FROM events ORDER BY id"
+            self.assertEqual([tuple(row) for row in db.execute(events)], expected)
             upgraded = dict(original, budget=300_000, evidence={"budget": {
                 "url": original["url"], "origin": "公告正文", "raw": "采购预算300000元", "status": "已提取"}})
             ingest(db, upgraded, "zj", silent=True)
             project = json.loads(db.execute("SELECT data FROM projects WHERE id=?", (project_id,)).fetchone()[0])
             self.assertEqual(project["budget"], 300_000)
             self.assertEqual(project["evidence"]["budget"]["url"], original["url"])
-            self.assertEqual(db.execute("SELECT count(*) FROM events").fetchone()[0], 1)
+            self.assertEqual([tuple(row) for row in db.execute(events)], expected)
 
     def test_live_priority_and_persistent_backfill_retry(self):
         source = dict(id="test", name="测试源", region="浙江")
