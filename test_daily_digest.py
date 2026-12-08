@@ -57,7 +57,7 @@ class DailyDigestTests(unittest.IsolatedAsyncioTestCase):
         await daily_digest.deliver(send, clock=self.clock)
         payload = json.loads(self.rows()[0]["payload"])["post"]["zh_cn"]
         self.assertIn("共 2 个项目", payload["content"][0][0]["text"])
-        self.assertEqual([line[-1]["href"] for line in payload["content"][1:]],
+        self.assertEqual([line[1]["href"] for line in payload["content"][1:]],
                          ["https://example.invalid/new?q=a&isIndex=", "https://example.invalid/eligible"])
         self.assertEqual(self.rows()[0]["state"], "sent")
         saved = self.rows()
@@ -88,7 +88,10 @@ class DailyDigestTests(unittest.IsolatedAsyncioTestCase):
         await daily_digest.deliver(transport, clock=self.clock)
         self.assertEqual([r["state"] for r in self.rows()], ["sent", "retry", "unknown", "sent"])
         self.assertTrue(all(fits_post(page) for page in pages))
-        self.assertEqual(sum(len(page["post"]["zh_cn"]["content"]) - 1 for page in pages), 7)
+        entries = [entry for page in pages for entry in page["post"]["zh_cn"]["content"][1:]]
+        self.assertEqual([entry[0]["text"] for entry in entries], [f"{i}. " for i in range(1, 8)])
+        self.assertTrue(all(entry[1]["tag"] == "a" and entry[1]["text"] == "消防采购" for entry in entries))
+        self.assertNotIn("查看原文", json.dumps(pages, ensure_ascii=False))
         self.now += timedelta(seconds=31)
         await daily_digest.deliver(transport, clock=self.clock)
         self.assertEqual(pages[-1], pages[1])
@@ -127,8 +130,8 @@ class DailyDigestTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(payload["sign"])
         self.assertEqual(payload["msg_type"], "post")
         self.assertLessEqual(len(received[0]), MAX_PAYLOAD_BYTES)
-        link = payload["content"]["post"]["zh_cn"]["content"][1][-1]
-        self.assertEqual(link, {"tag": "a", "text": "查看原文", "href": url})
+        link = payload["content"]["post"]["zh_cn"]["content"][1][1]
+        self.assertEqual(link, {"tag": "a", "text": "消防采购", "href": url})
         self.assertEqual(self.rows()[0]["state"], "sent")
 
     def test_migration_backup_keeps_history_and_is_repeatable(self):

@@ -77,15 +77,15 @@ def compose(report_date, items):
     pages = []
     current = []
     # Reserve enough space for the final page numbers, even before the page count is known.
-    for item in items:
+    for number, item in enumerate(items, 1):
         title_line = short_text(item.get("title"), 100) or "标题待核"
         region = short_text(item.get("region"), 24) or "地区待核"
         kind = short_text(item.get("kind"), 24) or "类型待核"
-        entry = [text_node(f"{title_line} · {region} · {kind}")]
+        entry = [text_node(f"{number}. "), text_node(title_line), text_node(f" · {region} · {kind}")]
         if url := original_url(item):
-            entry += [text_node("  "), link_node(url)]
+            entry[1] = dict(link_node(url), text=title_line)
             if not fits_post(page(count, count, [entry])):
-                entry = [entry[0], text_node("（原文链接过长）")]
+                entry[1] = text_node(title_line)
         if not fits_post(page(count, count, [*current, entry])):
             pages.append(current)
             current = []
