@@ -19,7 +19,7 @@ import monitor
 from collector import FujianDetailUnavailable, detail, extract, fujian_detail, list_rows, lost_overlap, read_sources, recover_fujian_detail, scan_list, shanghai_notice_path
 from monitor import fujian_channels, source_list, backfill_step, capture, choose_backfill, enqueue, process_detail, ready_details, send_verification_reminder, settings, state_save, states
 from notice_fields import parse_fields
-from storage import TZ, connection, ingest, initialize, now, reminders, stamp
+from storage import TZ, connection, ingest, initialize, now, stamp
 from webapp import app
 
 
@@ -741,12 +741,9 @@ class FlowTests(unittest.TestCase):
                  ("项目变更", notice("update")["url"])])
             change = json.loads(db.execute("SELECT data FROM events ORDER BY id DESC LIMIT 1").fetchone()[0])
             self.assertEqual(change["changes"]["递交截止"], [notice("a")["deadline"], changed])
-            reminders(db, (), datetime.fromisoformat(changed) - timedelta(days=2))
-            reminders(db, (), datetime.fromisoformat(changed) - timedelta(days=2))
             ingest(db, notice("stop", kind="终止", status="终止", deadline=None, budget=None,
                               published="2026-11-30T09:00:00+08:00"), "zj")
-            reminders(db, (), datetime.fromisoformat(changed) - timedelta(hours=20))
-            self.assertEqual(db.execute("SELECT count(*) FROM events WHERE kind='截止预警'").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT count(*) FROM events WHERE kind='截止预警'").fetchone()[0], 0)
 
     def test_content_history_and_first_subscription_without_project_change(self):
         row = notice("noise", kind="采购意向")
@@ -792,13 +789,12 @@ class FlowTests(unittest.TestCase):
             kind, data = db.execute("SELECT kind,data FROM events").fetchone()
             self.assertEqual(kind, "新标讯")
             self.assertEqual(json.loads(data)["changes"], {})
-            reminders(db, (), datetime.fromisoformat(exact) - timedelta(days=2))
             failed = dict(original, kind="更正", evidence={"deadline": {"status": "日期不一致，待核"}})
             ingest(db, failed, "zj")
             current = json.loads(db.execute("SELECT data FROM projects WHERE id=?", (project,)).fetchone()[0])
             self.assertEqual((current["budget"], current["deadline"], current["buyer"]),
                              (2_750_000, exact, "某消防救援站"))
-            self.assertEqual([r[0] for r in db.execute("SELECT kind FROM events ORDER BY id")], ["新标讯", "截止预警"])
+            self.assertEqual([r[0] for r in db.execute("SELECT kind FROM events ORDER BY id")], ["新标讯"])
 
     def test_correction_noise_and_structured_amount_changes(self):
         original = notice("original", budget=2_750_000, ceiling=2_800_000, deadline=None,
@@ -866,7 +862,7 @@ class FlowTests(unittest.TestCase):
             self.assertEqual([change["状态"] for change in changes[1:]],
                              [["正常采购", "暂停"], ["暂停", "恢复"], ["恢复", "终止"]])
 
-    def test_mock_feishu_delivery_uses_source_and_skips_obsolete_reminders(self):
+    def test_mock_feishu_delivery_uses_source_and_preserves_change_types(self):
         clock = datetime(2026, 12, 7, 10, tzinfo=TZ)
         self.enterContext(patch.object(storage, "now", return_value=clock))
         original = notice("original", budget=2_750_000, deadline="2026-12-08T09:00:00+08:00")
@@ -877,11 +873,9 @@ class FlowTests(unittest.TestCase):
         feishu = ("飞书",)
         with connection() as db:
             project = ingest(db, original, "zj", silent=True)
-            reminders(db, feishu, clock)
             for _ in range(31):
                 storage.emit(db, project, "项目变更", dict(original, changes={"采购内容": ["旧正文", "新正文"]}), feishu)
             ingest(db, changed, "zj-cg", destinations=feishu)
-            reminders(db, feishu, clock)
             ingest(db, stopped, "zj", destinations=feishu)
             intent = notice("intent", kind="采购意向", number="STAGE", budget=None, deadline=None)
             ingest(db, intent, "zj", silent=True)
@@ -909,8 +903,7 @@ class FlowTests(unittest.TestCase):
         self.assertTrue(stage.endswith("查看原文：" + notice("formal")["url"]))
         with connection() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM deliveries WHERE sent IS NULL AND attempts=0").fetchone()[0], 31)
-            cancelled = db.execute("SELECT count(*) FROM deliveries WHERE error LIKE '已取消，截止%'").fetchone()[0]
-            self.assertEqual(cancelled, 2)
+            self.assertFalse(db.execute("SELECT 1 FROM events WHERE kind='截止预警'").fetchone())
 
     def test_feishu_notice_layout_and_date_precision(self):
         item = notice("real-style", title="道路日常养护采购公告", budget=1_250_500, ceiling=5000,
@@ -1173,7 +1166,6 @@ class FlowTests(unittest.TestCase):
             current = json.loads(db.execute("SELECT data FROM projects WHERE id=?", (project_id,)).fetchone()[0])
             self.assertIsNone(current["deadline"])
             self.assertEqual(current["evidence"]["deadline"]["status"], "仅日期")
-            reminders(db, (), datetime(2026, 12, 3, tzinfo=TZ))
             self.assertEqual(db.execute("SELECT count(*) FROM events WHERE kind='截止预警'").fetchone()[0], 0)
 
     def test_repost_cosmetic_content_and_silent_field_upgrade(self):

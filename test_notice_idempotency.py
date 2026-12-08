@@ -177,7 +177,7 @@ class NoticeIdempotencyTests(unittest.TestCase):
         event_id = self.events()[0][0]
         send = AsyncMock(side_effect=[ValueError("mock failure"), None])
         with (patch.object(monitor, "targets", return_value={"飞书": "mock-only"}),
-              patch.object(monitor, "send_feishu", send), patch.object(monitor, "reminders"),
+              patch.object(monitor, "send_feishu", send),
               patch.object(monitor.httpx, "AsyncClient")):
             asyncio.run(monitor.send_due({}))
             with storage.connection() as db:

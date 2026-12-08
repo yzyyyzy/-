@@ -23,6 +23,7 @@ FIELDS = {"budget": "预算", "deadline": "递交截止", "content": "采购内�
 TIMES = ("registration_deadline", "document_deadline", "opening_at")
 TRACED_FIELDS = ("budget", "deadline", "ceiling", "package_budgets", *TIMES)
 AMOUNT_FIELDS = ("budget", "ceiling", "package_budgets")
+DEADLINE_REMINDER_KIND = "截止预警"
 REMINDER_HOLD_PREFIX = "截止预警暂缓 "
 
 
@@ -167,8 +168,8 @@ def review_fujian_link(db, url, correct_url=None):
                   correct_project_id=excluded.correct_project_id,reason=excluded.reason""",
                (url, old_id, correct_url, target_id, reason))
     db.execute("""UPDATE deliveries SET sent=?,error=? WHERE sent IS NULL AND event_id IN
-                  (SELECT id FROM events WHERE coalesce(json_extract(data,'$.source_url'),
-                   json_extract(data,'$.url'))=?)""", (stamp(), "已取消，" + reason, url))
+                  (SELECT id FROM events WHERE kind<>? AND coalesce(json_extract(data,'$.source_url'),
+                   json_extract(data,'$.url'))=?)""", (stamp(), "已取消，" + reason, DEADLINE_REMINDER_KIND, url))
     if not correct_url:
         db.execute("""UPDATE projects SET data=json_set(data,'$.link_review',?)
                       WHERE id=? AND json_extract(data,'$.url')=?""", (reason, old_id, url))
@@ -242,6 +243,8 @@ def shanghai_soe_notice_url(url):
 
 
 def emit(db, project_id, kind, data, destinations, key=None):
+    if kind == DEADLINE_REMINDER_KIND:
+        return
     time = stamp()
     source_url = data.get("source_url")
     if kind == "新标讯" and source_url:
@@ -646,10 +649,6 @@ def ingest(db, item, source, silent=False, destinations=(), *, enrichment=False,
             merged["deadline"] = None
         db.execute("UPDATE projects SET data=?,subscribed=?,updated=? WHERE id=?",
                    (encode(merged), subscribed, time if updated else project["updated"], project_id))
-        clock = now()
-        if reminder_terms(previous_project, project["subscribed"], clock) != reminder_terms(merged, subscribed, clock):
-            reconcile_reminder_deliveries(db, clock=clock, project_id=project_id, project_data=merged,
-                                          subscribed=subscribed)
     if not old_notice and (project is None or item["kind"] not in ("更正", "终止")):
         intent = first_intent if silent else "live"
         if intent:
@@ -674,71 +673,3 @@ def ingest(db, item, source, silent=False, destinations=(), *, enrichment=False,
 
 def incomplete_identity(item):
     return not norm(item.get("buyer")) or not norm(item.get("number")) or "..." in item.get("number", "")
-
-
-def reminder_terms(item, subscribed, clock):
-    hold = item.get("evidence", {}).get("deadline_hold")
-    deadline = hold.get("deadline") if hold else item.get("deadline")
-    if not subscribed or not deadline or item.get("status") == "终止" or item.get("link_review"):
-        return None, None, False
-    remaining = datetime.fromisoformat(deadline) - clock
-    if remaining <= timedelta(0):
-        return None, None, False
-    hours = 24 if remaining <= timedelta(hours=24) else 72 if remaining <= timedelta(days=3) else None
-    return deadline, hours, bool(hold or item.get("status") == "暂停")
-
-
-def reminder_delivery_state(item, subscribed, event, clock, *, was_held=False):
-    deadline, hours, held = reminder_terms(item, subscribed, clock)
-    if not deadline or event.get("deadline") != deadline:
-        return "cancel"
-    if held:
-        return "hold"
-    if was_held and event.get("hours") != hours:
-        return "cancel"
-    return "send" if hours else "hold"
-
-
-def set_reminder_delivery_state(db, row, event, state, clock):
-    key = (row["event_id"], row["channel"])
-    error = row["error"] or ""
-    if state == "cancel":
-        db.execute("""UPDATE deliveries SET sent=?,error=? WHERE event_id=? AND channel=? AND sent IS NULL""",
-                   (stamp(clock), "已取消，截止、资格或预警档位已变化", *key))
-    elif state == "hold" and not error.startswith(REMINDER_HOLD_PREFIX):
-        held_error = REMINDER_HOLD_PREFIX + encode([row["next_try"], row["error"]])
-        db.execute("""UPDATE deliveries SET next_try=?,error=? WHERE event_id=? AND channel=? AND sent IS NULL""",
-                   (max(row["next_try"], event["deadline"]), held_error, *key))
-    elif state == "send" and error.startswith(REMINDER_HOLD_PREFIX):
-        next_try, previous_error = json.loads(error[len(REMINDER_HOLD_PREFIX):])
-        db.execute("""UPDATE deliveries SET next_try=?,error=? WHERE event_id=? AND channel=? AND sent IS NULL""",
-                   (next_try, previous_error, *key))
-
-
-def reconcile_reminder_deliveries(db, clock, *, project_id=None, project_data=None, subscribed=None):
-    if project_id is None:
-        rows = db.execute("""SELECT d.*,e.data AS event_data,p.data AS project_data,p.subscribed
-            FROM deliveries d JOIN events e ON e.id=d.event_id JOIN projects p ON p.id=e.project_id
-            WHERE d.sent IS NULL AND e.kind='截止预警'""").fetchall()
-    else:
-        rows = db.execute("""SELECT d.*,e.data AS event_data FROM deliveries d JOIN events e ON e.id=d.event_id
-            WHERE d.sent IS NULL AND e.kind='截止预警' AND e.project_id=?""", (project_id,)).fetchall()
-    for row in rows:
-        event = json.loads(row["event_data"])
-        item = project_data if project_id is not None else json.loads(row["project_data"])
-        eligible = subscribed if project_id is not None else row["subscribed"]
-        held = (row["error"] or "").startswith(REMINDER_HOLD_PREFIX)
-        state = reminder_delivery_state(item, eligible, event, clock, was_held=held)
-        set_reminder_delivery_state(db, row, event, state, clock)
-
-
-def reminders(db, destinations, clock=None):
-    clock = clock or now()
-    reconcile_reminder_deliveries(db, clock)
-    for row in db.execute("SELECT id,data FROM projects WHERE subscribed=1").fetchall():
-        item = json.loads(row["data"])
-        deadline, threshold, held = reminder_terms(item, True, clock)
-        if held or not threshold:
-            continue
-        emit(db, row["id"], "截止预警", {**item, "hours": threshold}, destinations,
-             f"{row['id']}:{deadline}:{threshold}")

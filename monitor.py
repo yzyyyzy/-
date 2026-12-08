@@ -27,8 +27,8 @@ from notice_fields import merge_attachment
 from source_validator import list_interval_minutes, CollectionPaused, ConfigurationError, DATED_PROCUREMENT, collection_guard, effective_enabled, iter_channels
 import runtime_observation as observation
 import storage
-from storage import (REMINDER_HOLD_PREFIX, ROOT, connection, encode, ingest, now, reminder_delivery_state,
-                     reminders, review_fujian_link, set_reminder_delivery_state, stamp)
+from storage import (DEADLINE_REMINDER_KIND, REMINDER_HOLD_PREFIX, ROOT, connection, encode, ingest, now,
+                     review_fujian_link, stamp)
 
 LOG = logging.getLogger("monitor")
 PARSER_REVISION = 3
@@ -938,13 +938,13 @@ async def send_due(config):
         except ConfigurationError:
             LOG.warning("无法读取飞书消息来源名称，继续使用公告链接")
     with connection() as db:
-        reminders(db, tuple(destinations))
         pending = []
         for row in db.execute("""SELECT d.*, e.kind, e.data, e.time AS event_time, n.source AS notice_source
                                  FROM deliveries d JOIN events e ON e.id=d.event_id
                                  LEFT JOIN notices n ON n.url=coalesce(nullif(json_extract(e.data,'$.source_url'),''),
                                                                       json_extract(e.data,'$.url'))
-                                 WHERE d.sent IS NULL AND d.next_try<=? ORDER BY d.event_id""", (stamp(),)):
+                                 WHERE d.sent IS NULL AND d.next_try<=? AND e.kind<>?
+                                 ORDER BY d.event_id""", (stamp(), DEADLINE_REMINDER_KIND)):
             if row["channel"] not in destinations:
                 continue
             item = json.loads(row["data"])
@@ -964,21 +964,6 @@ async def send_due(config):
                                (stamp(), "已取消，" + invalid["reason"], row["event_id"], channel))
             if invalid:
                 continue
-            if row["kind"] == "截止预警":
-                with connection() as db:
-                    project = db.execute("""SELECT p.data,p.subscribed,d.* FROM projects p
-                        JOIN events e ON e.project_id=p.id JOIN deliveries d ON d.event_id=e.id
-                        WHERE e.id=? AND d.channel=? AND d.sent IS NULL""",
-                                         (row["event_id"], channel)).fetchone()
-                    if project is None:
-                        continue
-                    clock = now()
-                    held = (project["error"] or "").startswith(REMINDER_HOLD_PREFIX)
-                    state = reminder_delivery_state(json.loads(project["data"]), project["subscribed"],
-                                                    item, clock, was_held=held)
-                    set_reminder_delivery_state(db, project, item, state, clock)
-                    if state != "send" or project["next_try"] > stamp(clock):
-                        continue
             try:
                 if channel == "飞书":
                     lines = fit_feishu_lines(row["kind"], item, source_name=source_names.get(row["notice_source"]),
