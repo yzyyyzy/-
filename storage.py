@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import json
 import re
@@ -208,13 +209,55 @@ def matches(item, criteria):
             (criteria["maximum"] is None or budget <= criteria["maximum"]))
 
 
+def shanghai_soe_notice_url(url):
+    # Recognize only the official list navigation context observed on this route.
+    match = re.fullmatch(
+        r"(https://ljsca\.shggzy\.com/gqcgzbgg/[0-9]+)"
+        r"(?:\?(?:cExt=([A-Za-z0-9_-]{1,128}\.[A-Za-z0-9_-]{1,512}\.[A-Za-z0-9_-]{43})(?:&isIndex=)?"
+        r"|isIndex=&cExt=([A-Za-z0-9_-]{1,128}\.[A-Za-z0-9_-]{1,512}\.[A-Za-z0-9_-]{43})))?",
+        url,
+    )
+    if not match:
+        return None
+    token = match[2] or match[3]
+    if token is None:
+        return match[1]
+    try:
+        header, context = (
+            json.loads(base64.urlsafe_b64decode(value + "=" * (-len(value) % 4)), object_pairs_hook=tuple)
+            for value in token.split(".")[:2]
+        )
+    except (ValueError, UnicodeError):
+        return None
+    if header != (("alg", "HS256"),) or not isinstance(context, tuple) or len(context) != 3:
+        return None
+    if not all(isinstance(field, tuple) and len(field) == 2 and isinstance(field[0], str) for field in context):
+        return None
+    fields = dict(context)
+    if (fields.keys() == {"path", "pageNo", "exp"} and fields["path"] == "/search/queryContents.jhtml"
+            and type(fields["pageNo"]) is int and fields["pageNo"] > 0
+            and type(fields["exp"]) is int and fields["exp"] > 0):
+        return match[1]
+    return None
+
+
 def emit(db, project_id, kind, data, destinations, key=None):
     time = stamp()
     source_url = data.get("source_url")
     if kind == "新标讯" and source_url:
+        soe = shanghai_soe_notice_url(source_url)
+        if soe:
+            historical = db.execute("""SELECT json_extract(data,'$.source_url'),event_key FROM events
+                WHERE kind IN ('新标讯','采购阶段更新')
+                  AND (json_extract(data,'$.source_url') GLOB ? OR event_key GLOB ?)""",
+                                    (soe + "[?]*", "notice:first:" + soe + "[?]*"))
+            for previous_url, previous_key in historical:
+                if (shanghai_soe_notice_url(previous_url or "") == soe
+                        or shanghai_soe_notice_url((previous_key or "").removeprefix("notice:first:")) == soe):
+                    return
         # Shanghai's list and detail queue already recognize this numeric path.
         shanghai = re.fullmatch(r"(https?://ljsca\.shggzy\.com/jyxxzcgg/[0-9]+)(?:\?[^#]*)?", source_url)
-        notice_url = shanghai[1] if shanghai else source_url
+        notice_url = shanghai[1] if shanghai else soe or source_url
         key = "notice:first:" + notice_url
         variants = notice_url + "[?]*" if shanghai else None
         cursor = db.execute("""INSERT OR IGNORE INTO events(project_id,kind,data,time,event_key)
