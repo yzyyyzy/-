@@ -69,10 +69,10 @@ def compose(report_date, items):
         first = f"共 {count} 个项目"
         if total > 1:
             first += f"（第 {number}/{total} 页）"
-        return post_content(title, [[text_node(first)], *entries])
+        return post_content(title, [[text_node(first)], *(line for entry in entries for line in entry)])
 
     if not items:
-        return [page(1, 1, [[text_node("昨日无符合订阅条件的项目。")]])]
+        return [page(1, 1, [[[text_node("昨日无符合订阅条件的项目。")]]])]
 
     pages = []
     current = []
@@ -81,11 +81,12 @@ def compose(report_date, items):
         title_line = short_text(item.get("title"), 100) or "标题待核"
         region = short_text(item.get("region"), 24) or "地区待核"
         kind = short_text(item.get("kind"), 24) or "类型待核"
-        entry = [text_node(f"{number}. "), text_node(title_line), text_node(f" · {region} · {kind}")]
+        heading = [text_node(f"{number}. "), text_node(title_line)]
+        entry = [heading, [text_node(f"{region} · {kind}")]]
         if url := original_url(item):
-            entry[1] = dict(link_node(url), text=title_line)
+            heading[1] = dict(link_node(url), text=title_line)
             if not fits_post(page(count, count, [entry])):
-                entry[1] = text_node(title_line)
+                heading[1] = text_node(title_line)
         if not fits_post(page(count, count, [*current, entry])):
             pages.append(current)
             current = []
