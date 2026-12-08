@@ -19,7 +19,8 @@ from instance_lock import collection_instance
 from fujian_session import FujianSession, SOURCE, VerificationChanged
 from migrate_channel_ids import initialize_runtime
 from source_validator import CollectionPaused, ConfigurationError, effective_enabled
-from monitor import HISTORY_LIMIT, fujian_channels, feishu_setup_status, loop, schedule, schedule_backfill, schedule_details, send_due, send_verification_notifications, settings, source_list, states, targets
+import daily_digest
+from monitor import HISTORY_LIMIT, fujian_channels, feishu_setup_status, loop, schedule, schedule_backfill, schedule_details, send_daily_digest, send_due, send_verification_notifications, settings, source_list, states, targets
 from storage import KINDS, REGIONS, ROOT, connection, encode, matches, now, rule, stamp
 
 
@@ -31,6 +32,7 @@ async def collection_lifespan(app):
     with connection() as db:
         db.executemany("""UPDATE source_verifications SET opened_at=NULL
             WHERE source=? AND channel=? AND recovered_at IS NULL""", ((SOURCE, key) for key in fujian.channels))
+        digest_enabled = daily_digest.recover(db)
     app.state.collection_tick = None
 
     def collection_tick():
@@ -39,6 +41,8 @@ async def collection_lifespan(app):
     tasks = [asyncio.create_task(loop(action, interval)) for action, interval in (
         (lambda: schedule(fujian, on_tick=collection_tick), 15), (schedule_details, 15), (lambda: schedule_backfill(fujian), 15),
         (lambda: send_due(settings()), 20))]
+    if digest_enabled:
+        tasks.append(asyncio.create_task(loop(lambda: send_daily_digest(settings()), 20)))
     if fujian:
         tasks.append(asyncio.create_task(loop(fujian.observe, 2)))
         tasks.append(asyncio.create_task(send_verification_notifications(fujian)))

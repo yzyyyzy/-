@@ -18,10 +18,11 @@ import httpx
 
 import coverage_audit as audit
 import dated_scan
+import daily_digest
 import fujian_session
 from collector import (check_collection, Fetcher, FujianDetailUnavailable, check_attachments, detail_body,
                        needs_attachment_check, read_sources, scan_list, shanghai_notice_path)
-from feishu_messages import (MAX_PAYLOAD_BYTES, fit_feishu_lines, has_business_change,
+from feishu_messages import (MAX_PAYLOAD_BYTES, feishu_payload, fit_feishu_post, has_business_change,
                              verification_confirmation_lines, verification_reminder_lines)
 from notice_fields import merge_attachment
 from source_validator import list_interval_minutes, CollectionPaused, ConfigurationError, DATED_PROCUREMENT, collection_guard, effective_enabled, iter_channels
@@ -841,15 +842,17 @@ def delivery_error(exc):
 async def send_feishu(client, url, config, lines):
     sent_at = str(int(now().timestamp()))
     signature = base64.b64encode(digest(f"{sent_at}\n{config['FEISHU_SECRET']}".encode(), b"", "sha256")).decode()
-    payload = {"timestamp": sent_at, "sign": signature, "msg_type": "text", "content": {"text": "\n".join(lines)}}
-    if len(encode(payload).encode()) > MAX_PAYLOAD_BYTES:
+    body = encode(feishu_payload(lines, sent_at, signature)).encode()
+    if len(body) > MAX_PAYLOAD_BYTES:
         raise ValueError("飞书消息超过允许大小")
-    response = await client.post(url, json=payload)
+    response = await client.post(url, content=body, headers={"Content-Type": "application/json"})
     response.raise_for_status()
     payload = response.json()
     code = payload.get("code", payload.get("StatusCode"))
+    if type(code) is not int:
+        raise ValueError("飞书受理状态未知")
     if code != 0:
-        raise ValueError(f"飞书业务状态 {code if type(code) is int else '未知'}")
+        raise daily_digest.FeishuRejected(f"飞书业务状态 {code}")
 
 
 async def send_verification_reminder(client, config, destinations, session):
@@ -929,6 +932,17 @@ async def send_verification_notifications(session):
                 pass
 
 
+async def send_daily_digest(config):
+    destination = targets(config).get("飞书")
+    if not destination or now().hour < 7:
+        return
+    async with httpx.AsyncClient(timeout=10) as client:
+        async def send(message):
+            await send_feishu(client, destination, config, message)
+
+        await daily_digest.deliver(send, clock=now)
+
+
 async def send_due(config):
     destinations = targets(config)
     source_names = {}
@@ -966,9 +980,9 @@ async def send_due(config):
                 continue
             try:
                 if channel == "飞书":
-                    lines = fit_feishu_lines(row["kind"], item, source_name=source_names.get(row["notice_source"]),
-                                             clock=now())
-                    await send_feishu(client, destinations[channel], config, lines)
+                    message = fit_feishu_post(row["kind"], item, source_name=source_names.get(row["notice_source"]),
+                                              clock=now())
+                    await send_feishu(client, destinations[channel], config, message)
                 else:
                     body = encode(dict(id=row["event_id"], kind=row["kind"], notice=item)).encode()
                     signature = digest(config["EVENT_SECRET"].encode(), body, sha256).hex()

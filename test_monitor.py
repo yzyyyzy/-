@@ -890,17 +890,19 @@ class FlowTests(unittest.TestCase):
         with patch.object(monitor, "targets", return_value={"飞书": "https://example.org/mock"}), \
                 patch.object(monitor.httpx, "AsyncClient", return_value=client):
             asyncio.run(monitor.send_due({"FEISHU_SECRET": "mock"}))
-        change, termination, stage = [payload["content"]["text"] for payload in payloads]
-        self.assertTrue(all(payload["msg_type"] == "text" for payload in payloads))
+        self.assertTrue(all(payload["msg_type"] == "post" for payload in payloads))
+        posts = [payload["content"]["post"]["zh_cn"] for payload in payloads]
+        change, termination, stage = ["\n".join([post["title"], *(
+            "".join(node["text"] for node in paragraph) for paragraph in post["content"])]) for post in posts]
+        self.assertEqual([post["content"][-1] for post in posts],
+                         [[dict(tag="a", text="查看原文", href=url)]
+                          for url in (changed["url"], stopped["url"], notice("formal")["url"])])
         self.assertIn("递交截止：2026-12-08 09:00 → 2026-12-10 09:00", change)
         self.assertIn("来源：浙江政府采购网", change)
-        self.assertTrue(change.endswith("查看原文：" + changed["url"]))
         self.assertNotIn("模拟全文", change)
         self.assertIn("【项目终止】", termination)
         self.assertIn("项目状态：正常采购 → 终止", termination)
-        self.assertTrue(termination.endswith("查看原文：" + stopped["url"]))
         self.assertIn("公告阶段：采购意向 → 正式采购", stage)
-        self.assertTrue(stage.endswith("查看原文：" + notice("formal")["url"]))
         with connection() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM deliveries WHERE sent IS NULL AND attempts=0").fetchone()[0], 31)
             self.assertFalse(db.execute("SELECT 1 FROM events WHERE kind='截止预警'").fetchone())

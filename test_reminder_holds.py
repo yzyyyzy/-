@@ -110,9 +110,9 @@ class DeadlinePushTests(unittest.TestCase):
         self.dispatch(receive)
         self.assertEqual(self.legacy_rows(), before)
         self.assertEqual(set(payloads), {"/feishu", "/event"})
-        text = payloads["/feishu"][1]["content"]["text"]
-        self.assertIn("递交截止", text)
-        self.assertIn(correction["url"], text)
+        post = payloads["/feishu"][1]["content"]["post"]["zh_cn"]
+        self.assertTrue(any("递交截止" in node["text"] for paragraph in post["content"] for node in paragraph))
+        self.assertEqual(post["content"][-1], [dict(tag="a", text="查看原文", href=correction["url"])])
         headers, event = payloads["/event"]
         self.assertEqual(event["kind"], "项目变更")
         self.assertEqual(headers["X-Event-Id"], str(event["id"]))

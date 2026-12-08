@@ -3,6 +3,7 @@
 import re
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
+from urllib.parse import urlsplit
 
 from storage import TZ, business_changes, deadline_value, encode
 
@@ -150,7 +151,7 @@ def sections(*groups):
 
 
 def feishu_lines(kind, item, *, source_name=None, clock=None, compact=False, excerpt=True, package_limit=None):
-    url = item.get("source_url") or item.get("url")
+    url = original_url(item)
     link = [f"查看原文：{url}"] if url else []
     footer = link if compact else [*known_line("来源", source_name), *link]
     identity = [] if compact else [*known_line("地区", item.get("region")), *known_line("采购单位", item.get("buyer"))]
@@ -221,13 +222,13 @@ def verification_reminder_lines(menu, detected_at, oldest_pending):
     ])
 
 
-def fit_feishu_lines(kind, item, *, source_name, clock):
+def fit_feishu_lines(kind, item, *, source_name, clock, fits=None):
     def render(**options):
         return feishu_lines(kind, item, source_name=source_name, clock=clock, **options)
 
-    def fits(lines):
-        # Reserve space for the timestamp, signature and JSON envelope.
-        return len(encode("\n".join(lines)).encode()) <= MAX_PAYLOAD_BYTES - 128
+    if fits is None:
+        def fits(lines):
+            return len(encode("\n".join(lines)).encode()) <= MAX_PAYLOAD_BYTES - 128
 
     lines = render()
     if fits(lines):
@@ -251,6 +252,57 @@ def fit_feishu_lines(kind, item, *, source_name, clock):
         if fits(lines):
             return lines
     raise ValueError("飞书消息超过允许大小")
+
+
+def original_url(item):
+    url = item.get("source_url") or item.get("url")
+    if not isinstance(url, str) or re.search(r"[\s\x00-\x1f\x7f\\]", url):
+        return None
+    try:
+        parts = urlsplit(url)
+        if (parts.scheme in ("http", "https") and parts.hostname and parts.username is None
+                and (parts.port is None or parts.port > 0)):
+            return url
+    except ValueError:
+        pass
+    return None
+
+
+def text_node(value):
+    return {"tag": "text", "text": value or " "}
+
+
+def link_node(url):
+    return {"tag": "a", "text": "查看原文", "href": url}
+
+
+def post_content(title, paragraphs):
+    return {"post": {"zh_cn": {"title": title, "content": paragraphs}}}
+
+
+def feishu_payload(message, timestamp, signature):
+    kind = "post" if isinstance(message, dict) else "text"
+    content = message if kind == "post" else {"text": "\n".join(message)}
+    return {"timestamp": timestamp, "sign": signature, "msg_type": kind, "content": content}
+
+
+def fits_post(message):
+    return len(encode(feishu_payload(message, "0" * 10, "0" * 44)).encode()) <= MAX_PAYLOAD_BYTES
+
+
+def fit_feishu_post(kind, item, *, source_name, clock):
+    url = original_url(item)
+
+    def render(lines):
+        title, *body = lines
+        paragraphs = [[text_node(line)] for line in body]
+        if url and body and body[-1] == f"查看原文：{url}":
+            link = [link_node(url)]
+            paragraphs[-1] = link if fits_post(post_content(title, [link])) else [text_node("原文链接过长")]
+        return post_content(title, paragraphs)
+
+    return render(fit_feishu_lines(kind, item, source_name=source_name, clock=clock,
+                                    fits=lambda lines: fits_post(render(lines))))
 
 
 def verification_confirmation_lines(menu, recovered_at):
