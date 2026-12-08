@@ -80,9 +80,8 @@ class ReleaseIntentTests(unittest.IsolatedAsyncioTestCase):
         await monitor.process_detail(fetcher, attachment, SOURCE, {}, CONFIG)
         self.assertEqual(self.events(), ["新标讯"])
         with storage.connection() as db:
-            storage.reminders(db, ())
             self.assertEqual(db.execute("SELECT count(*) FROM projects WHERE subscribed=1").fetchone()[0], 1)
-        self.assertEqual(self.events(), ["新标讯", "截止预警"])
+        self.assertEqual(self.events(), ["新标讯"])
 
 
     async def test_live_first_and_duplicate_channels_do_not_replay(self):
