@@ -58,7 +58,7 @@ def projects(db, report_date):
         rank = (published, url)
         if project_id not in chosen or rank > chosen[project_id][0]:
             chosen[project_id] = rank, dict(item, source_url=url)
-    return [item for _, item in sorted(chosen.values(), key=lambda entry: entry[0])]
+    return [item for _, item in sorted(chosen.values(), key=lambda entry: entry[0], reverse=True)]
 
 
 def compose(report_date, items):
@@ -121,7 +121,7 @@ def claim(report_date, now):
                             WHERE d.report_date=? AND d.state IN ('pending','retry') AND d.next_try<=?
                               AND NOT EXISTS (SELECT 1 FROM daily_digest_deliveries p
                                               WHERE p.report_date=d.report_date AND p.part<d.part
-                                                AND p.state IN ('pending','sending','retry'))
+                                                AND p.state<>'sent')
                             ORDER BY d.part LIMIT 1""",
                         (report_date, storage.stamp(now))).fetchone()
         if row:

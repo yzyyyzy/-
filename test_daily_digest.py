@@ -82,13 +82,21 @@ class DailyDigestTests(unittest.IsolatedAsyncioTestCase):
             pages.append(message)
             if len(pages) == 2:
                 raise daily_digest.FeishuRejected("明确拒绝")
-            if len(pages) == 3:
+            if len(pages) == 4:
                 raise httpx.ReadTimeout("simulated")
 
         await daily_digest.deliver(transport, clock=self.clock)
-        self.assertEqual([r["state"] for r in self.rows()], ["sent", "retry", "unknown", "sent"])
+        self.assertEqual([r["state"] for r in self.rows()], ["sent", "retry", "pending", "pending"])
+        await daily_digest.deliver(transport, clock=self.clock)
+        self.assertEqual(len(pages), 2)
+        self.now += timedelta(seconds=31)
+        await daily_digest.deliver(transport, clock=self.clock)
+        self.assertEqual([r["state"] for r in self.rows()], ["sent", "sent", "unknown", "pending"])
+        self.assertEqual([r["attempts"] for r in self.rows()], [1, 2, 1, 0])
+        expected_pages = [json.loads(row["payload"]) for row in self.rows()]
+        self.assertEqual(pages, [expected_pages[i] for i in (0, 1, 1, 2)])
         self.assertTrue(all(fits_post(page) for page in pages))
-        entries = [entry for page in pages for entry in page["post"]["zh_cn"]["content"][1::2]]
+        entries = [entry for page in expected_pages for entry in page["post"]["zh_cn"]["content"][1::2]]
         self.assertEqual([entry[0]["text"] for entry in entries], [f"{i}. " for i in range(1, 8)])
         self.assertTrue(all(entry[1]["tag"] == "a" and entry[1]["text"] == "消防采购" for entry in entries))
         for page in pages:
@@ -98,13 +106,14 @@ class DailyDigestTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("查看原文", json.dumps(pages, ensure_ascii=False))
         self.now += timedelta(seconds=31)
         await daily_digest.deliver(transport, clock=self.clock)
-        self.assertEqual(pages[-1], pages[1])
-        self.assertEqual([r["attempts"] for r in self.rows()], [1, 2, 1, 1])
+        self.assertEqual(len(pages), 4)
         self.now = (self.now + timedelta(days=1)).replace(hour=0, minute=0, second=0)
         await daily_digest.deliver(transport, clock=self.clock)
-        self.assertEqual(len(pages), 5)
+        self.assertEqual(len(pages), 4)
 
     async def test_interrupted_attempt_recovered_as_unknown(self):
+        for i in range(2):
+            self.notice(i + 1, f"https://example.invalid/{i}?cExt=" + "p" * 9000, "2026-12-08")
         daily_digest.prepare(self.now.date() - timedelta(days=1))
         date_key = (self.now.date() - timedelta(days=1)).isoformat()
         self.assertIsNotNone(daily_digest.claim(date_key, self.now))
@@ -114,7 +123,7 @@ class DailyDigestTests(unittest.IsolatedAsyncioTestCase):
         send = AsyncMock()
         await daily_digest.deliver(send, clock=self.clock)
         send.assert_not_awaited()
-        self.assertEqual(self.rows()[0]["state"], "unknown")
+        self.assertEqual([r["state"] for r in self.rows()], ["unknown", "pending"])
 
     async def test_actual_signed_feishu_request(self):
         url = "https://ljsca.shggzy.com/gqcgzbgg/9196222?cExt=official&isIndex="
