@@ -58,7 +58,7 @@ def projects(db, report_date):
         rank = (published, url)
         if project_id not in chosen or rank > chosen[project_id][0]:
             chosen[project_id] = rank, dict(item, source_url=url)
-    return [item for _, item in sorted(chosen.values(), key=lambda entry: entry[0], reverse=True)]
+    return [item for _, item in sorted(chosen.values(), key=lambda entry: entry[0])]
 
 
 def compose(report_date, items):
@@ -117,9 +117,13 @@ def prepare(report_date):
 def claim(report_date, now):
     with storage.connection() as db:
         db.execute("BEGIN IMMEDIATE")
-        row = db.execute("""SELECT part,payload,attempts FROM daily_digest_deliveries
-                            WHERE report_date=? AND state IN ('pending','retry') AND next_try<=?
-                            ORDER BY part LIMIT 1""", (report_date, storage.stamp(now))).fetchone()
+        row = db.execute("""SELECT d.part,d.payload,d.attempts FROM daily_digest_deliveries d
+                            WHERE d.report_date=? AND d.state IN ('pending','retry') AND d.next_try<=?
+                              AND NOT EXISTS (SELECT 1 FROM daily_digest_deliveries p
+                                              WHERE p.report_date=d.report_date AND p.part<d.part
+                                                AND p.state IN ('pending','sending','retry'))
+                            ORDER BY d.part LIMIT 1""",
+                        (report_date, storage.stamp(now))).fetchone()
         if row:
             db.execute("""UPDATE daily_digest_deliveries SET state='sending',attempts=attempts+1
                           WHERE report_date=? AND part=?""", (report_date, row["part"]))
